@@ -1,0 +1,396 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Module, { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+process.on("uncaughtException", (e) => {
+  console.error("UNCAUGHT EXCEPTION:", e);
+  process.exit(1);
+});
+process.on("unhandledRejection", (e) => {
+  console.error("UNHANDLED REJECTION:", e);
+  process.exit(1);
+});
+
+const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "esp-user-flows-"));
+fs.writeFileSync(path.join(tmpWs, "local_hello.py"), "print('LOCAL_OK')\n", "utf-8");
+
+let treeViewOpts;
+const commands = {};
+const fsProviders = {};
+const contexts = {};
+let activeEditor = null;
+let nextInputBoxValue = null;
+let nextWarningAnswer = "Delete";
+let activeTerminalListeners = [];
+let createdTerminals = [];
+let outputLog = "";
+let errorMessages = [];
+
+const origLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === "vscode") {
+    return {
+      EventEmitter: class {
+        constructor() {
+          this._listeners = [];
+          this.event = (fn) => {
+            this._listeners.push(fn);
+            return { dispose: () => {} };
+          };
+        }
+        fire(v) {
+          for (const fn of this._listeners) fn(v);
+        }
+      },
+      TreeItem: class {
+        constructor(label, collapsibleState) {
+          this.label = label;
+          this.collapsibleState = collapsibleState;
+        }
+      },
+      TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+      FileType: { Unknown: 0, File: 1, Directory: 2 },
+      FileChangeType: { Changed: 1, Created: 2, Deleted: 3 },
+      FileSystemError: {
+        FileNotFound: (u) => new Error("FileNotFound: " + u),
+        Unavailable: (m) => new Error("Unavailable: " + m),
+        NoPermissions: (m) => new Error("NoPermissions: " + m),
+      },
+      ThemeIcon: class {
+        constructor(id, color) {
+          this.id = id;
+          this.color = color;
+        }
+      },
+      ThemeColor: class {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      DataTransferItem: class {
+        constructor(v) {
+          this.value = v;
+        }
+        async asString() {
+          return String(this.value);
+        }
+      },
+      StatusBarAlignment: { Left: 1 },
+      ProgressLocation: { Notification: 15 },
+      ConfigurationTarget: { Global: 1 },
+      Disposable: class {
+        constructor(fn) {
+          this.dispose = fn;
+        }
+      },
+      Uri: {
+        from: (o) => o,
+        file: (p) => ({ fsPath: p, path: p, scheme: "file" }),
+        parse: (s) => ({ toString: () => s, scheme: "https", fsPath: "" }),
+      },
+      env: {
+        openExternal: async () => true,
+      },
+      extensions: {
+        getExtension: () => ({ id: "ms-python.python" }),
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (k, d) =>
+            k === "autoSetupEnv"
+              ? false
+              : k === "enableMockDevice"
+                ? true
+                : k === "pythonPath"
+                  ? path.join(rootDir, ".venv", "Scripts", "python.exe")
+                  : d,
+          update: async () => {},
+        }),
+        registerFileSystemProvider: (scheme, provider) => {
+          fsProviders[scheme] = provider;
+          return { dispose: () => {} };
+        },
+        onDidSaveTextDocument: () => ({ dispose: () => {} }),
+        fs: {
+          delete: async (uri) => {
+            fs.rmSync(uri.fsPath, { recursive: true, force: true });
+          },
+          rename: async (oldUri, newUri) => {
+            fs.renameSync(oldUri.fsPath, newUri.fsPath);
+          },
+        },
+        workspaceFolders: [{ name: "TestRepo", uri: { fsPath: tmpWs } }],
+      },
+      window: {
+        get activeTextEditor() {
+          return activeEditor;
+        },
+        createOutputChannel: () => ({
+          appendLine: (s) => {
+            outputLog += s + "\n";
+          },
+          append: (s) => {
+            outputLog += s;
+          },
+          show: () => {},
+          dispose: () => {},
+        }),
+        createTreeView: (_id, opts) => {
+          treeViewOpts = opts;
+          return { dispose: () => {} };
+        },
+        createStatusBarItem: () => ({ show: () => {}, dispose: () => {} }),
+        setStatusBarMessage: () => ({ dispose: () => {} }),
+        createTerminal: (opts) => {
+          const writes = [];
+          opts.pty.onDidWrite((chunk) => writes.push(chunk));
+          const term = { name: opts.name, pty: opts.pty, writes, shown: 0, show() { this.shown++; } };
+          opts.pty.open();
+          createdTerminals.push(term);
+          return term;
+        },
+        onDidCloseTerminal: () => ({ dispose: () => {} }),
+        onDidChangeActiveTerminal: (fn) => {
+          activeTerminalListeners.push(fn);
+          return { dispose: () => {} };
+        },
+        showTextDocument: async (uri) => ({ uri }),
+        showInputBox: async () => nextInputBoxValue,
+        withProgress: async (_opts, fn) => fn({ report: () => {} }),
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async () => nextWarningAnswer,
+        showErrorMessage: async (m) => {
+          errorMessages.push(m);
+          return undefined;
+        },
+      },
+      commands: {
+        executeCommand: async (id, ...args) => {
+          if (id === "setContext") {
+            contexts[args[0]] = args[1];
+            return;
+          }
+          if (commands[id]) {
+            return commands[id](...args);
+          }
+        },
+        registerCommand: (id, fn) => {
+          commands[id] = fn;
+          return { dispose: () => {} };
+        },
+      },
+    };
+  }
+  return origLoad.apply(this, arguments);
+};
+
+async function run() {
+  const ext = require(path.join(rootDir, "dist", "extension.js"));
+  const ctx = {
+    extensionPath: rootDir,
+    globalStorageUri: { fsPath: path.join(tmpWs, ".storage") },
+    globalState: { get: () => false, update: async () => {} },
+    subscriptions: [],
+  };
+
+  try {
+    ext.activate(ctx);
+    await new Promise((r) => setTimeout(r, 700));
+
+    const tree = treeViewOpts.treeDataProvider;
+    const dnd = treeViewOpts.dragAndDropController;
+
+    // Flow 1: Disconnected state & section order (Project first, Devices last)
+    const root = await tree.getChildren();
+    assert.deepEqual(root.map((x) => x.label), ["Project", "Devices"]);
+    assert.equal(contexts["espMpremote.hasConnectedDevice"], false);
+    assert.equal(contexts["espMpremote.isScriptRunning"], false);
+    console.log("[Flow 1] Disconnected state & Project/Devices layout OK");
+
+    // Flow 2: Connect to mock://esp32-mvp
+    const devices = await tree.getChildren(root[1]);
+    const mockDevice = devices.find((d) => d.label === "mock://esp32-mvp");
+    assert.ok(mockDevice, "mock://esp32-mvp must be listed");
+    await commands["espMpremote.connectDevice"](mockDevice);
+    assert.equal(contexts["espMpremote.hasConnectedDevice"], true);
+    console.log("[Flow 2] Connect to mock://esp32-mvp OK");
+
+    // Flow 3: New file/folder, mpremote:/// write, rename, recursive folder delete, mip install
+    const [boardSection, repoSection] = await tree.getChildren(root[0]);
+    nextInputBoxValue = "created_on_board.py";
+    await commands["espMpremote.newFile"](boardSection);
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/created_on_board.py" },
+      new TextEncoder().encode("print('BOARD_FILE_OK')\n")
+    );
+    const boardFiles1 = await tree.getChildren(boardSection);
+    const createdBoardItem = boardFiles1.find((f) => f.label === "created_on_board.py");
+    assert.ok(createdBoardItem, "created_on_board.py should exist on board");
+
+    // Rename on board
+    nextInputBoxValue = "renamed_on_board.py";
+    await commands["espMpremote.renameItem"](createdBoardItem);
+    const boardFilesRenamed = await tree.getChildren(boardSection);
+    const renamedBoardItem = boardFilesRenamed.find((f) => f.label === "renamed_on_board.py");
+    assert.ok(renamedBoardItem, "renamed_on_board.py should exist after rename");
+
+    // Recursive non-empty folder delete on board
+    nextInputBoxValue = "nested_dir";
+    await commands["espMpremote.newFolder"](boardSection);
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/nested_dir/inner.py" },
+      new TextEncoder().encode("x = 1\n")
+    );
+    commands["espMpremote.refreshFiles"]();
+    const boardWithDir = await tree.getChildren(boardSection);
+    const nestedDirItem = boardWithDir.find((f) => f.label === "nested_dir");
+    assert.ok(nestedDirItem, "nested_dir should exist on board");
+    nextWarningAnswer = "Delete";
+    await commands["espMpremote.deleteDeviceFile"](nestedDirItem);
+    await commands["espMpremote.deleteDeviceFile"](renamedBoardItem);
+    const boardFiles2 = await tree.getChildren(boardSection);
+    assert.ok(!boardFiles2.some((f) => f.label === "nested_dir"), "Non-empty dir should be deleted recursively");
+    assert.ok(!boardFiles2.some((f) => f.label === "renamed_on_board.py"), "Deleted file should be removed");
+
+    // mip install into /lib
+    nextInputBoxValue = "umqtt.simple";
+    await commands["espMpremote.mipInstall"]();
+    const libDirItem = (await tree.getChildren(boardSection)).find((f) => f.label === "lib");
+    const libChildren = await tree.getChildren(libDirItem);
+    assert.ok(
+      libChildren.some((f) => f.label.includes("umqtt")),
+      `Expected mip package in /lib, got: ${libChildren.map((f) => f.label)}`
+    );
+
+    nextInputBoxValue = "sub_local";
+    await commands["espMpremote.newFolder"](repoSection);
+    assert.ok(fs.existsSync(path.join(tmpWs, "sub_local")), "Local folder should be created");
+    console.log("[Flow 3] New file/folder, rename, recursive board rm, mip install OK");
+
+    // Flow 4: Bidirectional Drag & Drop (Repo -> Board, Board -> Repo)
+    const repoItems = await tree.getChildren(repoSection);
+    const localHello = repoItems.find((i) => i.label === "local_hello.py");
+    const store1 = new Map();
+    const dt1 = { set: (k, v) => store1.set(k, v), get: (k) => store1.get(k) };
+    dnd.handleDrag([localHello], dt1);
+    await dnd.handleDrop(boardSection, dt1);
+    const boardFiles3 = await tree.getChildren(boardSection);
+    assert.ok(boardFiles3.some((f) => f.label === "local_hello.py"), "Repo->Board DnD failed");
+
+    const mainOnBoard = boardFiles3.find((f) => f.label === "main.py");
+    const store2 = new Map();
+    const dt2 = { set: (k, v) => store2.set(k, v), get: (k) => store2.get(k) };
+    dnd.handleDrag([mainOnBoard], dt2);
+    await dnd.handleDrop(repoSection, dt2);
+    assert.ok(fs.existsSync(path.join(tmpWs, "main.py")), "Board->Repo DnD failed");
+    console.log("[Flow 4] Bidirectional Drag & Drop OK");
+
+    // Flow 5: Run infinite-loop script, verify highlight & isScriptRunning, then SWITCH to another script
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/loop_a.py" },
+      new TextEncoder().encode("import time\nwhile True:\n    time.sleep(0.05)\n")
+    );
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/quick_b.py" },
+      new TextEncoder().encode("print('SWITCHED_TO_B')\n")
+    );
+    commands["espMpremote.refreshFiles"]();
+    const boardFiles4 = await tree.getChildren(boardSection);
+    const loopA = boardFiles4.find((f) => f.label === "loop_a.py");
+    const quickB = boardFiles4.find((f) => f.label === "quick_b.py");
+
+    const runLoopPromise = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Loop A should be running");
+    const duringRun = await tree.getChildren(boardSection);
+    const runningItem = duringRun.find((f) => f.label === "loop_a.py");
+    assert.equal(runningItem.contextValue, "device-file-running", "Loop A should be highlighted as running");
+
+    // Click amber skip-forward on quick_b.py while loop_a.py is still running!
+    outputLog = "";
+    await commands["espMpremote.switchTreeFile"](quickB);
+    await runLoopPromise;
+    assert.ok(
+      outputLog.includes("SWITCHED_TO_B"),
+      `Expected quick_b.py output after switching. Got outputLog=${JSON.stringify(outputLog)} errors=${JSON.stringify(errorMessages)}`
+    );
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Running flag should clear after quick_b finishes");
+    console.log("[Flow 5] Run infinite loop -> amber skip-forward switch to another file OK");
+
+    // Flow 6: Interactive input() + output in terminal, Ctrl+C in terminal, and Open REPL stops loop
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/ask_name.py" },
+      new TextEncoder().encode("name = input('Name: ')\nprint('GREETING:', name)\n")
+    );
+    commands["espMpremote.refreshFiles"]();
+    const boardFiles5 = await tree.getChildren(boardSection);
+    const askName = boardFiles5.find((f) => f.label === "ask_name.py");
+
+    const runInputPromise = commands["espMpremote.runTreeFile"](askName);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    assert.ok(createdTerminals.length >= 1, "Terminal should open on script run");
+    createdTerminals[0].pty.handleInput("ESP32S3\r");
+    await runInputPromise;
+    const termText = createdTerminals[0].writes.join("");
+    assert.ok(
+      termText.includes("GREETING: ESP32S3"),
+      `Expected interactive input() greeting in terminal, got: ${JSON.stringify(termText)}`
+    );
+
+    // Open REPL button stops a running infinite loop
+    const runLoop2 = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    await commands["espMpremote.openRepl"]();
+    await runLoop2;
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "openRepl should stop running script");
+
+    // Ctrl+C typed directly into terminal stops a running infinite loop
+    const runLoop3 = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    createdTerminals[0].pty.handleInput("\x03");
+    await runLoop3;
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Ctrl+C in terminal should stop running script");
+    console.log("[Flow 6] Terminal interactive input()/output, Open REPL & Ctrl+C stop OK");
+
+    // Flow 7: Disconnect WITHOUT stopping a running script first!
+    const runLoop4 = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    const tDisc = performance.now();
+    await commands["espMpremote.disconnectDevice"]();
+    await runLoop4;
+    const discMs = performance.now() - tDisc;
+    assert.ok(discMs < 3000, `Disconnect while running took too long: ${discMs}ms`);
+    assert.equal(contexts["espMpremote.hasConnectedDevice"], false);
+    assert.equal(contexts["espMpremote.isScriptRunning"], false);
+    console.log(`[Flow 7] Disconnect without stopping script first OK (${discMs.toFixed(0)} ms)`);
+
+    // Flow 8: Graceful deactivate (no 'Channel has been closed' errors)
+    for (const sub of ctx.subscriptions) {
+      sub.dispose();
+    }
+    ext.deactivate();
+    assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
+    console.log("[Flow 8] Graceful deactivate with zero errors OK");
+
+    console.log("\nALL 8 USER-FLOW TESTS PASSED.");
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+  process.exit(0);
+}
+
+run().catch((err) => {
+  console.error("USER-FLOW TEST FAILED:", err);
+  process.exit(1);
+});

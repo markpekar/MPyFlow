@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.vsix
+__pycache__/
+*.pyc
+.venv/
+.vscode-test/
+.DS_Store
+Thumbs.db
+*.log

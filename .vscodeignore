@@ -1,0 +1,14 @@
+.vscode/**
+.vscode-test/**
+.venv/**
+src/**
+scripts/**
+examples/**
+node_modules/**
+tsconfig.json
+**/*.map
+**/*.ts
+*.vsix
+**/__pycache__/**
+**/*.pyc
+.gitignore

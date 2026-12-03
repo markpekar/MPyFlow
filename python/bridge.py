@@ -1,0 +1,964 @@
+#!/usr/bin/env python3
+"""
+Persistent Python Sidecar for ESP/MicroPython VS Code Extension.
+
+Protocol: NDJSON (one JSON-RPC 2.0 object per line) over stdin/stdout.
+All non-RPC logs and stray print() calls are redirected to stderr.
+Supports both real hardware via mpremote.transport_serial.SerialTransport
+and a built-in virtual device (mock://esp32-mvp) for hardware-free testing.
+"""
+
+import base64
+import hashlib
+import io
+import json
+import os
+import posixpath
+import queue
+import sys
+import threading
+import time
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# 1. Isolate stdout strictly for JSON-RPC frames.
+_rpc_fd = os.dup(1)
+_rpc_out = os.fdopen(_rpc_fd, "w", buffering=1, encoding="utf-8", newline="\n")
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+
+try:
+    from serial.tools import list_ports  # type: ignore
+except Exception:
+    list_ports = None  # type: ignore
+
+try:
+    from mpremote.transport_serial import SerialTransport  # type: ignore
+except Exception:
+    SerialTransport = None  # type: ignore
+
+try:
+    from mpremote import mip as mpremote_mip  # type: ignore
+except Exception:
+    mpremote_mip = None  # type: ignore
+
+
+MOCK_PORT = "mock://esp32-mvp"
+
+write_lock = threading.Lock()
+port_lock = threading.Lock()
+cmd_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"[bridge.py] {msg}\n")
+    sys.stderr.flush()
+
+
+def send_json(payload: Dict[str, Any]) -> None:
+    line = json.dumps(payload, ensure_ascii=False)
+    with write_lock:
+        _rpc_out.write(line + "\n")
+        _rpc_out.flush()
+
+
+def send_result(req_id: Any, result: Any) -> None:
+    send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def send_error(req_id: Any, code: int, message: str, data: Any = None) -> None:
+    err: Dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    send_json({"jsonrpc": "2.0", "id": req_id, "error": err})
+
+
+def send_notification(method: str, params: Dict[str, Any]) -> None:
+    send_json({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+class MockTransport:
+    """In-memory virtual ESP32 MicroPython device for MVP testing without hardware."""
+
+    def __init__(self, on_repl_data: Callable[[str], None]) -> None:
+        self.port = MOCK_PORT
+        self._on_repl_data = on_repl_data
+        self._line_buf = ""
+        self._closed = False
+        self._interrupt_event = threading.Event()
+        self._stdin_queue: "queue.Queue[str]" = queue.Queue()
+        self._stdin_line_buf = ""
+        self._globals: Dict[str, Any] = {"__name__": "__main__"}
+        self._files: Dict[str, bytes] = {
+            "/boot.py": (
+                "# boot.py -- run on boot-up\n"
+                "import gc\n"
+                "gc.collect()\n"
+            ).encode("utf-8"),
+            "/main.py": (
+                "# main.py -- sample ESP32 MicroPython script\n"
+                "print('Hello from mock://esp32-mvp!')\n"
+                "x = 21 * 2\n"
+                "print('Answer =', x)\n"
+            ).encode("utf-8"),
+            "/lib/sensor.py": (
+                "def read_temp():\n"
+                "    return 24.7\n"
+            ).encode("utf-8"),
+        }
+        self._dirs = {"/", "/lib"}
+        self._emit_banner()
+
+    def _emit_banner(self) -> None:
+        self._on_repl_data(
+            "MicroPython v1.24.0-mock on 2026-01-01; ESP32-S3 (Virtual MVP)\r\n"
+            "Type \"help()\" for more information.\r\n>>> "
+        )
+
+    def _norm(self, path: str) -> str:
+        if not path:
+            return "/"
+        p = posixpath.normpath("/" + path.lstrip("/"))
+        return p
+
+    def listdir(self, path: str) -> List[Dict[str, Any]]:
+        base = self._norm(path)
+        if base not in self._dirs:
+            raise FileNotFoundError(f"Directory not found: {base}")
+
+        seen: Dict[str, Dict[str, Any]] = {}
+        prefix = "/" if base == "/" else base + "/"
+
+        for d in sorted(self._dirs):
+            if d == base or not d.startswith(prefix):
+                continue
+            rest = d[len(prefix) :]
+            if "/" not in rest and rest:
+                seen[rest] = {
+                    "name": rest,
+                    "path": prefix + rest,
+                    "isDir": True,
+                    "size": 0,
+                }
+
+        for fpath, content in sorted(self._files.items()):
+            if not fpath.startswith(prefix):
+                continue
+            rest = fpath[len(prefix) :]
+            if "/" not in rest and rest:
+                seen[rest] = {
+                    "name": rest,
+                    "path": fpath,
+                    "isDir": False,
+                    "size": len(content),
+                }
+
+        return sorted(seen.values(), key=lambda item: (not item["isDir"], item["name"]))
+
+    def read_file(self, path: str) -> bytes:
+        p = self._norm(path)
+        if p not in self._files:
+            raise FileNotFoundError(f"File not found: {p}")
+        return self._files[p]
+
+    def write_file(self, path: str, data: bytes) -> None:
+        p = self._norm(path)
+        parent = posixpath.dirname(p)
+        if parent and parent not in self._dirs:
+            self.mkdir(parent)
+        self._files[p] = data
+
+    def rm_file(self, path: str) -> None:
+        p = self._norm(path)
+        if p in self._files:
+            del self._files[p]
+            return
+        if p in self._dirs and p != "/":
+            prefix = p + "/"
+            for f in list(self._files.keys()):
+                if f.startswith(prefix):
+                    del self._files[f]
+            for d in list(self._dirs):
+                if d == p or d.startswith(prefix):
+                    self._dirs.discard(d)
+            return
+        raise FileNotFoundError(f"Path not found: {p}")
+
+    def rename(self, old_path: str, new_path: str) -> None:
+        src = self._norm(old_path)
+        dst = self._norm(new_path)
+        if src == dst:
+            return
+        if src in self._files:
+            parent = posixpath.dirname(dst)
+            if parent and parent not in self._dirs:
+                self.mkdir(parent)
+            self._files[dst] = self._files.pop(src)
+            return
+        if src in self._dirs and src != "/":
+            prefix = src + "/"
+            self.mkdir(dst)
+            for d in list(self._dirs):
+                if d.startswith(prefix):
+                    self._dirs.discard(d)
+                    self._dirs.add(dst + d[len(src) :])
+            self._dirs.discard(src)
+            for f in list(self._files.keys()):
+                if f.startswith(prefix):
+                    self._files[dst + f[len(src) :]] = self._files.pop(f)
+            return
+        raise FileNotFoundError(f"Path not found: {src}")
+
+    def mip_install(self, package: str, target: str = "/lib") -> Dict[str, Any]:
+        target_dir = self._norm(target)
+        self.mkdir(target_dir)
+        pkg_name = package.split("@")[0].split("/")[-1].replace("-", "_")
+        if not pkg_name.endswith(".py"):
+            pkg_name += ".py"
+        dest = posixpath.join(target_dir, pkg_name)
+        self.write_file(dest, f"# Mock mip package: {package}\n".encode("utf-8"))
+        return {"ok": True, "package": package, "target": target_dir}
+
+    def mkdir(self, path: str) -> None:
+        p = self._norm(path)
+        parts = [seg for seg in p.split("/") if seg]
+        cur = ""
+        for seg in parts:
+            cur += "/" + seg
+            self._dirs.add(cur)
+
+    def hash_file(self, path: str) -> Optional[str]:
+        p = self._norm(path)
+        if p not in self._files:
+            return None
+        return hashlib.sha256(self._files[p]).hexdigest()
+
+    def write_stdin(self, data: str) -> None:
+        for ch in data:
+            if ch == "\x03":  # Ctrl+C
+                self._stdin_line_buf = ""
+                self._interrupt_event.set()
+                self._stdin_queue.put("\x03")
+                return
+            elif ch in ("\r", "\n"):
+                line = self._stdin_line_buf
+                self._stdin_line_buf = ""
+                self._stdin_queue.put(line)
+            elif ch in ("\x7f", "\b"):
+                if self._stdin_line_buf:
+                    self._stdin_line_buf = self._stdin_line_buf[:-1]
+            else:
+                self._stdin_line_buf += ch
+
+    def exec_code(
+        self, code: str, on_output: Optional[Callable[[str], None]] = None
+    ) -> Tuple[str, str]:
+        self._interrupt_event.clear()
+        self._stdin_line_buf = ""
+        while not self._stdin_queue.empty():
+            try:
+                self._stdin_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+
+        def _interruptible_sleep(seconds: float) -> None:
+            if self._interrupt_event.wait(max(0.0, float(seconds))):
+                raise KeyboardInterrupt()
+
+        def _mock_input(prompt: str = "") -> str:
+            if prompt:
+                out_buf.write(prompt)
+                if on_output:
+                    on_output(prompt)
+            while True:
+                if self._interrupt_event.is_set():
+                    raise KeyboardInterrupt()
+                try:
+                    val = self._stdin_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if val == "\x03" or self._interrupt_event.is_set():
+                    raise KeyboardInterrupt()
+                if on_output:
+                    on_output(val + "\n")
+                return val
+
+        # Patch sleep & input helpers in mock globals so infinite loops & input() work in tests
+        self._globals["_mock_sleep"] = _interruptible_sleep
+        self._globals["input"] = _mock_input
+        orig_sleep = time.sleep
+        time.sleep = _interruptible_sleep  # type: ignore
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                exec(compile(code, "<device>", "exec"), self._globals)
+        except KeyboardInterrupt:
+            err_buf.write("KeyboardInterrupt\n")
+        except Exception:
+            err_buf.write(traceback.format_exc())
+        finally:
+            time.sleep = orig_sleep  # type: ignore
+
+        out_str = out_buf.getvalue()
+        if on_output and out_str:
+            on_output(out_str)
+        return out_str, err_buf.getvalue()
+
+    def write_repl(self, data: str) -> None:
+        for ch in data:
+            if ch == "\x03":  # Ctrl+C
+                self._line_buf = ""
+                self._on_repl_data("^C\r\nKeyboardInterrupt\r\n>>> ")
+            elif ch == "\x04":  # Ctrl+D
+                self._line_buf = ""
+                self._on_repl_data("\r\nMPY: soft reboot\r\n")
+                self._emit_banner()
+            elif ch == "\x02":  # Ctrl+B
+                self._on_repl_data("\r\n")
+                self._emit_banner()
+            elif ch in ("\r", "\n"):
+                line = self._line_buf
+                self._line_buf = ""
+                self._on_repl_data("\r\n")
+                if line.strip():
+                    out, err = self._eval_repl_line(line)
+                    if out:
+                        self._on_repl_data(out.replace("\n", "\r\n"))
+                    if err:
+                        self._on_repl_data(err.replace("\n", "\r\n"))
+                self._on_repl_data(">>> ")
+            elif ch in ("\x7f", "\b"):
+                if self._line_buf:
+                    self._line_buf = self._line_buf[:-1]
+                    self._on_repl_data("\b \b")
+            else:
+                self._line_buf += ch
+                self._on_repl_data(ch)
+
+    def _eval_repl_line(self, line: str) -> Tuple[str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                try:
+                    val = eval(compile(line, "<repl>", "eval"), self._globals)
+                    if val is not None:
+                        print(repr(val))
+                except SyntaxError:
+                    exec(compile(line, "<repl>", "exec"), self._globals)
+        except Exception:
+            err_buf.write(traceback.format_exc())
+        return out_buf.getvalue(), err_buf.getvalue()
+
+    def soft_reset(self) -> None:
+        self._globals = {"__name__": "__main__"}
+        self._on_repl_data("\r\nMPY: soft reboot\r\n")
+        self._emit_banner()
+
+    def hard_reset(self) -> None:
+        self._globals = {"__name__": "__main__"}
+        self._on_repl_data("\r\n[MOCK] Hard reset (machine.reset())\r\n")
+        self._emit_banner()
+
+    def interrupt(self) -> None:
+        self._interrupt_event.set()
+        self.write_repl("\x03")
+
+    def info(self) -> Dict[str, Any]:
+        return {
+            "port": self.port,
+            "platform": "esp32-mock",
+            "version": "MicroPython v1.24.0-mock",
+            "isMock": True,
+        }
+
+    def mip_install(
+        self,
+        package: str,
+        target: Optional[str] = None,
+        index: Optional[str] = None,
+        mpy: bool = True,
+        on_output: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        pkg = package.strip()
+        if not pkg:
+            raise ValueError("Package name cannot be empty.")
+
+        pkg_name = pkg.split("@", 1)[0]
+        base_name = pkg_name.rstrip("/").rsplit("/", 1)[-1]
+        if base_name.endswith(".py") or base_name.endswith(".mpy"):
+            file_name = base_name
+        else:
+            module_name = base_name.replace("-", "_").replace(".", "_") or "package"
+            file_name = f"{module_name}.py"
+
+        resolved_target = self._norm(target or "/lib")
+        dest = (
+            f"/{file_name}"
+            if resolved_target == "/"
+            else f"{resolved_target}/{file_name}"
+        )
+
+        if on_output:
+            on_output(f"Installing {pkg} to {resolved_target} (mock)")
+            on_output(f"Installing: {dest}")
+
+        stub_content = (
+            f"# Mock mip package: {pkg}\n"
+            f"PACKAGE_NAME = {pkg!r}\n"
+        ).encode("utf-8")
+        self.write_file(dest, stub_content)
+
+        return {
+            "ok": True,
+            "package": pkg,
+            "target": resolved_target,
+        }
+
+    def close(self) -> None:
+        self._closed = True
+
+
+class RealSerialSession:
+    """Wrapper around mpremote.transport_serial.SerialTransport."""
+
+    def __init__(self, port: str, baudrate: int) -> None:
+        if SerialTransport is None:
+            raise RuntimeError(
+                "mpremote is not installed in this Python environment. "
+                "Install it with: pip install mpremote"
+            )
+        self.port = port
+        self.baudrate = baudrate
+        self.transport = SerialTransport(port, baudrate=baudrate, wait=0)
+        # Ensure short read timeout so repl_reader stays responsive (~20ms)
+        if hasattr(self.transport, "serial") and self.transport.serial is not None:
+            self.transport.serial.timeout = 0.02
+
+    def _in_raw_repl(self, fn: Callable[[], Any]) -> Any:
+        self.transport.enter_raw_repl(soft_reset=False)
+        try:
+            return fn()
+        finally:
+            self.transport.exit_raw_repl()
+
+    def listdir(self, path: str) -> List[Dict[str, Any]]:
+        norm = "/" if not path else ("/" + path.lstrip("/"))
+        if norm != "/" and norm.endswith("/"):
+            norm = norm.rstrip("/")
+
+        def _do() -> List[Dict[str, Any]]:
+            entries = self.transport.fs_listdir(norm)
+            result: List[Dict[str, Any]] = []
+            prefix = "/" if norm == "/" else norm + "/"
+            for entry in entries:
+                # mpremote DirResult(name, st_mode, st_ino, st_size)
+                name = entry.name
+                is_dir = (entry.st_mode & 0x4000) != 0
+                result.append(
+                    {
+                        "name": name,
+                        "path": prefix + name,
+                        "isDir": is_dir,
+                        "size": int(entry.st_size),
+                    }
+                )
+            return sorted(result, key=lambda item: (not item["isDir"], item["name"]))
+
+        return self._in_raw_repl(_do)
+
+    def read_file(self, path: str) -> bytes:
+        norm = "/" + path.lstrip("/")
+        return self._in_raw_repl(lambda: self.transport.fs_readfile(norm))
+
+    def write_file(self, path: str, data: bytes) -> None:
+        norm = "/" + path.lstrip("/")
+        self._in_raw_repl(lambda: self.transport.fs_writefile(norm, data))
+
+    def rm_file(self, path: str) -> None:
+        norm = "/" + path.lstrip("/")
+        if norm != "/" and norm.endswith("/"):
+            norm = norm.rstrip("/")
+
+        def _rm_recursive(p: str) -> None:
+            st = self.transport.fs_stat(p)
+            is_dir = (st.st_mode & 0x4000) != 0
+            if is_dir:
+                for entry in self.transport.fs_listdir(p):
+                    child = ("/" if p == "/" else p + "/") + entry.name
+                    _rm_recursive(child)
+                self.transport.fs_rmdir(p)
+            else:
+                self.transport.fs_rmfile(p)
+
+        self._in_raw_repl(lambda: _rm_recursive(norm))
+
+    def rename(self, old_path: str, new_path: str) -> None:
+        src = "/" + old_path.lstrip("/")
+        dst = "/" + new_path.lstrip("/")
+        cmd = f"import os\nos.rename({src!r}, {dst!r})\n"
+        self._in_raw_repl(lambda: self.transport.exec(cmd))
+
+    def hash_file(self, path: str) -> Optional[str]:
+        norm = "/" + path.lstrip("/")
+
+        def _do() -> Optional[str]:
+            try:
+                digest = self.transport.fs_hashfile(norm, "sha256")
+                return digest.hex() if isinstance(digest, (bytes, bytearray)) else str(digest)
+            except FileNotFoundError:
+                return None
+
+        return self._in_raw_repl(_do)
+
+    def mip_install(self, package: str, target: str = "/lib") -> Dict[str, Any]:
+        if mpremote_mip is None:
+            raise RuntimeError("mpremote.mip module is not available in this Python environment.")
+        pkg = package.strip()
+        version = None
+        if "@" in pkg:
+            pkg, version = pkg.split("@", 1)
+        target_dir = "/" + target.lstrip("/")
+
+        def _do() -> Dict[str, Any]:
+            try:
+                self.transport.fs_mkdir(target_dir)
+            except Exception:
+                pass
+            mpremote_mip._install_package(
+                self.transport,
+                pkg,
+                mpremote_mip._PACKAGE_INDEX.rstrip("/"),
+                target_dir,
+                version,
+                True,
+            )
+            return {"ok": True, "package": package, "target": target_dir}
+
+        return self._in_raw_repl(_do)
+
+    def mkdir(self, path: str) -> None:
+        norm = "/" + path.lstrip("/")
+        self._in_raw_repl(lambda: self.transport.fs_mkdir(norm))
+
+    def exec_code(
+        self, code: str, on_output: Optional[Callable[[str], None]] = None
+    ) -> Tuple[str, str]:
+        def _do() -> Tuple[str, str]:
+            collected = bytearray()
+
+            def _consumer(chunk: bytes) -> None:
+                clean = chunk.replace(b"\x04", b"")
+                if not clean:
+                    return
+                collected.extend(clean)
+                if on_output:
+                    on_output(clean.decode("utf-8", errors="replace"))
+
+            self.transport.exec_raw_no_follow(code)
+            _, err_bytes = self.transport.follow(timeout=None, data_consumer=_consumer)
+            return (
+                collected.decode("utf-8", errors="replace"),
+                err_bytes.decode("utf-8", errors="replace"),
+            )
+
+        return self._in_raw_repl(_do)
+
+    def soft_reset(self) -> None:
+        self.transport.serial.write(b"\x03\x04")
+        self.transport.serial.flush()
+
+    def hard_reset(self) -> None:
+        self.transport.enter_raw_repl(soft_reset=False)
+        try:
+            self.transport.exec_raw_no_follow("import machine; machine.reset()")
+        finally:
+            try:
+                self.transport.exit_raw_repl()
+            except Exception:
+                # Board may immediately reset USB-CDC before exiting raw REPL
+                pass
+
+    def interrupt(self) -> None:
+        self.transport.serial.write(b"\x03\x03")
+        self.transport.serial.flush()
+
+    def write_repl(self, data: str) -> None:
+        self.transport.serial.write(data.encode("utf-8"))
+        self.transport.serial.flush()
+
+    def write_stdin(self, data: str) -> None:
+        self.transport.serial.write(data.encode("utf-8"))
+        self.transport.serial.flush()
+
+    def read_repl_chunk(self) -> bytes:
+        ser = self.transport.serial
+        if not ser or not ser.is_open:
+            return b""
+        n = ser.in_waiting
+        if n > 0:
+            return ser.read(n)
+        return b""
+
+    def info(self) -> Dict[str, Any]:
+        out, _ = self.exec_code(
+            "import sys, json; "
+            "print(json.dumps({'platform': sys.platform, 'version': sys.version}))"
+        )
+        parsed = json.loads(out.strip()) if out.strip() else {}
+        return {
+            "port": self.port,
+            "platform": parsed.get("platform", "micropython"),
+            "version": parsed.get("version", "unknown"),
+            "isMock": False,
+        }
+
+    def mip_install(
+        self,
+        package: str,
+        target: Optional[str] = None,
+        index: Optional[str] = None,
+        mpy: bool = True,
+        on_output: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        if mpremote_mip is None:
+            raise RuntimeError(
+                "mpremote.mip is not available in this Python environment. "
+                "Install or upgrade mpremote with: pip install -U mpremote"
+            )
+
+        pkg = package.strip()
+        if not pkg:
+            raise ValueError("Package name cannot be empty.")
+
+        version: Optional[str] = None
+        if "@" in pkg:
+            pkg, version = pkg.split("@", 1)
+
+        resolved_index = (index or mpremote_mip._PACKAGE_INDEX).rstrip("/")
+
+        def _do() -> Dict[str, Any]:
+            resolved_target = target.strip() if target else ""
+            if not resolved_target:
+                self.transport.exec("import sys")
+                lib_paths = [
+                    p
+                    for p in self.transport.eval("sys.path")
+                    if isinstance(p, str) and not p.startswith("/rom") and p.endswith("/lib")
+                ]
+                resolved_target = lib_paths[0] if lib_paths and lib_paths[0] else "/lib"
+            resolved_target = "/" + resolved_target.lstrip("/")
+            if resolved_target != "/" and resolved_target.endswith("/"):
+                resolved_target = resolved_target.rstrip("/")
+
+            stream = _MipOutputStream(on_output)
+            with redirect_stdout(stream):
+                mpremote_mip._install_package(
+                    self.transport,
+                    pkg,
+                    resolved_index,
+                    resolved_target,
+                    version,
+                    mpy,
+                )
+            stream.flush()
+            return {
+                "ok": True,
+                "package": package.strip(),
+                "target": resolved_target,
+            }
+
+        return self._in_raw_repl(_do)
+
+    def close(self) -> None:
+        self.transport.close()
+
+
+class BridgeState:
+    def __init__(self) -> None:
+        self.session: Optional[Any] = None
+        self.port: Optional[str] = None
+        self.repl_running = False
+        self.exec_active = False
+        self.repl_thread: Optional[threading.Thread] = None
+
+    def set_state(self, state: str) -> None:
+        send_notification("device/state", {"state": state, "port": self.port})
+
+    def start_repl_reader(self) -> None:
+        if isinstance(self.session, MockTransport):
+            return
+        self.repl_running = True
+        self.repl_thread = threading.Thread(target=self._repl_loop, daemon=True)
+        self.repl_thread.start()
+
+    def stop_repl_reader(self) -> None:
+        self.repl_running = False
+        if self.repl_thread and self.repl_thread.is_alive():
+            self.repl_thread.join(timeout=0.5)
+        self.repl_thread = None
+
+    def _repl_loop(self) -> None:
+        while self.repl_running:
+            chunk = b""
+            try:
+                if port_lock.acquire(timeout=0.02):
+                    try:
+                        if isinstance(self.session, RealSerialSession):
+                            chunk = self.session.read_repl_chunk()
+                    finally:
+                        port_lock.release()
+            except Exception as exc:
+                log(f"REPL reader error: {exc}")
+                self.repl_running = False
+                dropped_port = self.port
+                self.port = None
+                send_notification("device/state", {"state": "offline", "port": dropped_port, "unexpected": True})
+                return
+
+            if chunk:
+                send_notification(
+                    "repl/data", {"data": chunk.decode("utf-8", errors="replace")}
+                )
+            else:
+                time.sleep(0.01)
+
+
+state = BridgeState()
+
+
+def list_available_ports(include_mock: bool = True) -> List[Dict[str, Any]]:
+    ports: List[Dict[str, Any]] = []
+    if list_ports is not None:
+        try:
+            for p in list_ports.comports():
+                ports.append(
+                    {
+                        "port": p.device,
+                        "description": p.description or p.device,
+                        "hwid": p.hwid or "",
+                        "manufacturer": p.manufacturer or "",
+                        "isMock": False,
+                    }
+                )
+        except Exception as exc:
+            log(f"Failed to enumerate serial ports: {exc}")
+
+    if include_mock:
+        ports.append(
+            {
+                "port": MOCK_PORT,
+                "description": "Virtual ESP32-S3 (Mock MVP Device)",
+                "hwid": "MOCK:ESP32:0001",
+                "manufacturer": "Local Simulator",
+                "isMock": True,
+            }
+        )
+    return ports
+
+
+def require_session() -> Any:
+    if state.session is None:
+        raise RuntimeError("No device connected. Call device/connect first.")
+    return state.session
+
+
+def dispatch_request(req: Dict[str, Any]) -> None:
+    req_id = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+
+    try:
+        if method == "ports/list":
+            include_mock = bool(params.get("includeMock", True))
+            send_result(req_id, {"ports": list_available_ports(include_mock)})
+            return
+
+        if method == "device/connect":
+            port = str(params["port"])
+            baudrate = int(params.get("baudrate", 115200))
+
+            state.stop_repl_reader()
+            with port_lock:
+                if state.session is not None:
+                    try:
+                        state.session.close()
+                    except Exception:
+                        pass
+                    state.session = None
+                    state.port = None
+
+                if port == MOCK_PORT:
+                    state.session = MockTransport(
+                        on_repl_data=lambda data: send_notification(
+                            "repl/data", {"data": data}
+                        )
+                    )
+                else:
+                    state.session = RealSerialSession(port, baudrate)
+                state.port = port
+
+            state.start_repl_reader()
+            state.set_state("idle")
+            send_result(req_id, {"connected": True, "port": port})
+            return
+
+        if method == "device/disconnect":
+            state.stop_repl_reader()
+            with port_lock:
+                if state.session is not None:
+                    try:
+                        state.session.close()
+                    except Exception:
+                        pass
+                state.session = None
+                state.port = None
+            state.set_state("offline")
+            send_result(req_id, {"disconnected": True})
+            return
+
+        # Operations requiring an active device session
+        with port_lock:
+            sess = require_session()
+            if method == "device/info":
+                result = sess.info()
+            elif method == "device/softReset":
+                sess.soft_reset()
+                result = {"ok": True}
+            elif method == "device/hardReset":
+                sess.hard_reset()
+                result = {"ok": True}
+            elif method == "fs/ls":
+                path = str(params.get("path", "/"))
+                result = {"entries": sess.listdir(path)}
+            elif method == "fs/read":
+                path = str(params["path"])
+                raw = sess.read_file(path)
+                result = {
+                    "path": path,
+                    "contentBase64": base64.b64encode(raw).decode("ascii"),
+                }
+            elif method == "fs/write":
+                path = str(params["path"])
+                raw = base64.b64decode(str(params["contentBase64"]))
+                sess.write_file(path, raw)
+                result = {"ok": True, "bytes": len(raw)}
+            elif method == "fs/rm":
+                path = str(params["path"])
+                sess.rm_file(path)
+                result = {"ok": True}
+            elif method == "fs/rename":
+                old_path = str(params["oldPath"])
+                new_path = str(params["newPath"])
+                sess.rename(old_path, new_path)
+                result = {"ok": True}
+            elif method == "fs/mkdir":
+                path = str(params["path"])
+                sess.mkdir(path)
+                result = {"ok": True}
+            elif method == "fs/hash":
+                path = str(params["path"])
+                digest = sess.hash_file(path)
+                result = {"exists": digest is not None, "sha256": digest}
+            elif method == "mip/install":
+                package = str(params["package"])
+                target = str(params.get("target", "/lib"))
+                send_notification("mip/output", {"data": f"Installing {package} -> {target}...\n"})
+                result = sess.mip_install(package, target)
+                send_notification("mip/output", {"data": f"Done installing {package}.\n"})
+            elif method == "exec/run":
+                code = str(params["code"])
+                state.exec_active = True
+                try:
+                    stdout, stderr = sess.exec_code(
+                        code,
+                        on_output=lambda chunk: send_notification("exec/output", {"data": chunk}),
+                    )
+                finally:
+                    state.exec_active = False
+                result = {"stdout": stdout, "stderr": stderr}
+            else:
+                send_error(req_id, -32601, f"Method not found: {method}")
+                return
+        send_result(req_id, result)
+
+    except Exception as exc:
+        log(f"Error handling {method}: {exc}")
+        if req_id is not None:
+            send_error(req_id, -32000, str(exc))
+
+
+def worker_loop() -> None:
+    while True:
+        req = cmd_queue.get()
+        if req is None:
+            break
+        dispatch_request(req)
+        cmd_queue.task_done()
+
+
+def main() -> None:
+    log("Sidecar started")
+    worker = threading.Thread(target=worker_loop, daemon=True)
+    worker.start()
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            log(f"Invalid JSON frame: {exc}")
+            continue
+
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+        req_id = msg.get("id")
+
+        # Out-of-band fast paths (do not wait behind queued exec/fs commands)
+        if method == "repl/write":
+            if state.session is not None:
+                try:
+                    data = str(params.get("data", ""))
+                    if state.exec_active:
+                        # Feed interactive input() or Ctrl+C directly to the running script
+                        state.session.write_stdin(data)
+                    elif port_lock.acquire(timeout=0.05):
+                        try:
+                            state.session.write_repl(data)
+                        finally:
+                            port_lock.release()
+                except Exception as exc:
+                    log(f"repl/write error: {exc}")
+            continue
+
+        if method == "device/interrupt":
+            try:
+                if state.session is not None:
+                    state.session.interrupt()
+                if req_id is not None:
+                    send_result(req_id, {"ok": True})
+            except Exception as exc:
+                if req_id is not None:
+                    send_error(req_id, -32000, str(exc))
+            continue
+
+        cmd_queue.put(msg)
+
+    # Graceful shutdown on stdin EOF
+    state.stop_repl_reader()
+    with port_lock:
+        if state.session is not None:
+            try:
+                state.session.close()
+            except Exception:
+                pass
+    log("Sidecar stopped")
+
+
+if __name__ == "__main__":
+    main()

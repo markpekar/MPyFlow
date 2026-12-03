@@ -1,0 +1,537 @@
+{
+  "name": "mpyflow",
+  "displayName": "MPyFlow",
+  "description": "Fast, native-addon-free MicroPython extension for VS Code (ESP32, RP2040/Pico, STM32, ESP8266) powered by a persistent mpremote sidecar.",
+  "version": "0.1.0",
+  "publisher": "markpekar",
+  "license": "MIT",
+  "icon": "media/icon.jpg",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/markpekar/MPyFlow.git"
+  },
+  "bugs": {
+    "url": "https://github.com/markpekar/MPyFlow/issues"
+  },
+  "homepage": "https://github.com/markpekar/MPyFlow#readme",
+  "keywords": [
+    "micropython",
+    "mpremote",
+    "esp32",
+    "esp8266",
+    "rp2040",
+    "pico",
+    "stm32",
+    "embedded",
+    "iot"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Other"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/*.py",
+    "onView:espMpremote.explorer",
+    "onCommand:espMpremote.connectDevice",
+    "onCommand:espMpremote.openRepl",
+    "onCommand:espMpremote.setupEnvironment",
+    "onCommand:espMpremote.configureIntelliSense",
+    "onCommand:espMpremote.mipInstall"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "esp-mpremote",
+          "title": "MPyFlow",
+          "icon": "$(circuit-board)"
+        }
+      ]
+    },
+    "views": {
+      "esp-mpremote": [
+        {
+          "id": "espMpremote.explorer",
+          "name": "MPyFlow"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "espMpremote.refreshDevices",
+        "category": "MPyFlow",
+        "title": "Refresh Devices — Scan USB/serial ports for MicroPython boards",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "espMpremote.connectDevice",
+        "category": "MPyFlow",
+        "title": "Connect Device — Open persistent serial connection to this board",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "espMpremote.disconnectDevice",
+        "category": "MPyFlow",
+        "title": "Disconnect Device — Close serial connection and release port",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "espMpremote.openRepl",
+        "category": "MPyFlow",
+        "title": "Open REPL Terminal — Launch interactive MicroPython console on connected board",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "espMpremote.runActiveFile",
+        "category": "MPyFlow",
+        "title": "Run Active File — Execute current Python script on connected board",
+        "icon": {
+          "light": "media/play-green.svg",
+          "dark": "media/play-green.svg"
+        }
+      },
+      {
+        "command": "espMpremote.runTreeFile",
+        "category": "MPyFlow",
+        "title": "Run File on Board — Execute this file on the connected MicroPython device",
+        "icon": {
+          "light": "media/play-green.svg",
+          "dark": "media/play-green.svg"
+        },
+        "enablement": "espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning"
+      },
+      {
+        "command": "espMpremote.switchTreeFile",
+        "category": "MPyFlow",
+        "title": "Stop Current & Run This File — Interrupt running script and start this file",
+        "icon": {
+          "light": "media/skip-forward-amber.svg",
+          "dark": "media/skip-forward-amber.svg"
+        },
+        "enablement": "espMpremote.hasConnectedDevice && espMpremote.isScriptRunning"
+      },
+      {
+        "command": "espMpremote.runTreeFileDisabled",
+        "category": "MPyFlow",
+        "title": "Run Unavailable — Connect a MicroPython board first",
+        "icon": {
+          "light": "media/play-gray.svg",
+          "dark": "media/play-gray.svg"
+        },
+        "enablement": "false"
+      },
+      {
+        "command": "espMpremote.uploadActiveFile",
+        "category": "MPyFlow",
+        "title": "Upload Active File — Copy current file to connected board filesystem",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "espMpremote.syncToBoard",
+        "category": "MPyFlow",
+        "title": "Upload Project to Board — Sync changed local files to connected board",
+        "icon": "$(cloud-upload)",
+        "enablement": "espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning"
+      },
+      {
+        "command": "espMpremote.syncFromBoard",
+        "category": "MPyFlow",
+        "title": "Download Board to Project — Sync changed files from connected board to repository",
+        "icon": "$(cloud-download)",
+        "enablement": "espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning"
+      },
+      {
+        "command": "espMpremote.refreshFiles",
+        "category": "MPyFlow",
+        "title": "Refresh Board Files — Reload file tree from connected board",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "espMpremote.refreshRepo",
+        "category": "MPyFlow",
+        "title": "Refresh Repository — Reload local workspace file tree",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "espMpremote.newFile",
+        "category": "MPyFlow",
+        "title": "New File — Create a new file in this directory",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "espMpremote.newFolder",
+        "category": "MPyFlow",
+        "title": "New Folder — Create a new folder in this directory",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "espMpremote.openDeviceFile",
+        "category": "MPyFlow",
+        "title": "Open Device File — Read file from board into editor"
+      },
+      {
+        "command": "espMpremote.deleteDeviceFile",
+        "category": "MPyFlow",
+        "title": "Delete from Board — Permanently remove this item from board",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "espMpremote.deleteLocalFile",
+        "category": "MPyFlow",
+        "title": "Delete from Repository — Move this local file or folder to Trash",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "espMpremote.renameItem",
+        "category": "MPyFlow",
+        "title": "Rename — Rename this file or folder",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "espMpremote.mipInstall",
+        "category": "MPyFlow",
+        "title": "Install Package (mip) — Install a MicroPython library into /lib on board",
+        "icon": "$(package)",
+        "enablement": "espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning"
+      },
+      {
+        "command": "espMpremote.softReset",
+        "category": "MPyFlow",
+        "title": "Soft Reset Device — Reboot MicroPython interpreter (Ctrl+D)",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "espMpremote.hardReset",
+        "category": "MPyFlow",
+        "title": "Hard Reset Device — Hardware reboot microcontroller (machine.reset())",
+        "icon": "$(zap)"
+      },
+      {
+        "command": "espMpremote.interrupt",
+        "category": "MPyFlow",
+        "title": "Interrupt Running Script — Stop code execution on board (Ctrl+C)",
+        "icon": {
+          "light": "media/stop-red.svg",
+          "dark": "media/stop-red.svg"
+        }
+      },
+      {
+        "command": "espMpremote.setupEnvironment",
+        "category": "MPyFlow",
+        "title": "Setup / Reinstall Local Python & MicroPython Stubs",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "espMpremote.configureIntelliSense",
+        "category": "MPyFlow",
+        "title": "Configure MicroPython IntelliSense — Apply stubs to workspace settings",
+        "icon": "$(lightbulb)"
+      },
+      {
+        "command": "espMpremote.selectBoardStubs",
+        "category": "MPyFlow",
+        "title": "Select MicroPython Board Stubs — Choose target port or auto-detect",
+        "icon": "$(circuit-board)"
+      },
+      {
+        "command": "espMpremote.showDriverHelp",
+        "category": "MPyFlow",
+        "title": "USB Drivers & Cable Help — Links for CP210x, CH340, FTDI drivers",
+        "icon": "$(question)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "espMpremote.disconnectDevice",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.openRepl",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.runActiveFile",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.uploadActiveFile",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.syncToBoard",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.syncFromBoard",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.mipInstall",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.refreshFiles",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.softReset",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.hardReset",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.interrupt",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.renameItem",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.openDeviceFile",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.deleteDeviceFile",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.deleteLocalFile",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.newFile",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.newFolder",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.refreshRepo",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.runTreeFile",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.switchTreeFile",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.runTreeFileDisabled",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "espMpremote.openRepl",
+          "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice",
+          "group": "navigation@1"
+        },
+        {
+          "command": "espMpremote.softReset",
+          "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice",
+          "group": "navigation@2"
+        },
+        {
+          "command": "espMpremote.hardReset",
+          "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "espMpremote.refreshDevices",
+          "when": "view == espMpremote.explorer && viewItem == section-devices",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.connectDevice",
+          "when": "view == espMpremote.explorer && viewItem == device-offline",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.disconnectDevice",
+          "when": "view == espMpremote.explorer && viewItem == device-connected",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.newFile",
+          "when": "view == espMpremote.explorer && ((viewItem == section-board && espMpremote.hasConnectedDevice) || viewItem == device-dir || viewItem == section-repo || viewItem == local-dir)",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.newFolder",
+          "when": "view == espMpremote.explorer && ((viewItem == section-board && espMpremote.hasConnectedDevice) || viewItem == device-dir || viewItem == section-repo || viewItem == local-dir)",
+          "group": "inline@2"
+        },
+        {
+          "command": "espMpremote.mipInstall",
+          "when": "view == espMpremote.explorer && viewItem == section-board && espMpremote.hasConnectedDevice",
+          "group": "inline@3"
+        },
+        {
+          "command": "espMpremote.syncFromBoard",
+          "when": "view == espMpremote.explorer && viewItem == section-board && espMpremote.hasConnectedDevice",
+          "group": "inline@4"
+        },
+        {
+          "command": "espMpremote.refreshFiles",
+          "when": "view == espMpremote.explorer && viewItem == section-board && espMpremote.hasConnectedDevice",
+          "group": "inline@5"
+        },
+        {
+          "command": "espMpremote.syncToBoard",
+          "when": "view == espMpremote.explorer && viewItem == section-repo && espMpremote.hasConnectedDevice",
+          "group": "inline@3"
+        },
+        {
+          "command": "espMpremote.refreshRepo",
+          "when": "view == espMpremote.explorer && viewItem == section-repo",
+          "group": "inline@4"
+        },
+        {
+          "command": "espMpremote.runTreeFile",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == local-file) && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.switchTreeFile",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == local-file) && espMpremote.hasConnectedDevice && espMpremote.isScriptRunning",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.runTreeFileDisabled",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == local-file) && !espMpremote.hasConnectedDevice",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.interrupt",
+          "when": "view == espMpremote.explorer && (viewItem == device-file-running || viewItem == local-file-running) && espMpremote.hasConnectedDevice",
+          "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.renameItem",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-dir || viewItem == local-file || viewItem == local-dir)",
+          "group": "inline@2"
+        },
+        {
+          "command": "espMpremote.deleteDeviceFile",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-dir)",
+          "group": "inline@3"
+        },
+        {
+          "command": "espMpremote.deleteLocalFile",
+          "when": "view == espMpremote.explorer && (viewItem == local-file || viewItem == local-dir)",
+          "group": "inline@3"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "espMpremote.runActiveFile",
+          "when": "editorLangId == python && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning",
+          "group": "navigation@1"
+        },
+        {
+          "command": "espMpremote.interrupt",
+          "when": "editorLangId == python && espMpremote.hasConnectedDevice && espMpremote.isScriptRunning",
+          "group": "navigation@1"
+        },
+        {
+          "command": "espMpremote.softReset",
+          "when": "editorLangId == python && espMpremote.hasConnectedDevice",
+          "group": "navigation@2"
+        },
+        {
+          "command": "espMpremote.hardReset",
+          "when": "editorLangId == python && espMpremote.hasConnectedDevice",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "MPyFlow",
+      "properties": {
+        "espMpremote.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Base Python executable used to create the isolated local venv (or used directly if autoSetupEnv is disabled)."
+        },
+        "espMpremote.autoSetupEnv": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically create a local isolated Python venv and install mpremote + MicroPython stubs on startup."
+        },
+        "espMpremote.autoDownloadPython": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically download a standalone Python 3.12 via uv if no working system Python 3 with venv is installed."
+        },
+        "espMpremote.stubsPackage": {
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "micropython-stdlib-stubs",
+            "micropython-esp32-stubs",
+            "micropython-esp8266-stubs",
+            "micropython-rp2-stubs",
+            "micropython-stm32-stubs",
+            "micropython-samd-stubs",
+            "micropython-unix-stubs"
+          ],
+          "enumDescriptions": [
+            "Universal MicroPython stdlib stubs by default, then automatically install & switch to the connected board's port stubs (ESP32, ESP8266, RP2040/Pico, STM32, SAMD, Unix, etc.).",
+            "Universal MicroPython standard library stubs (works for all ports).",
+            "ESP32 / ESP32-S2 / ESP32-S3 / ESP32-C3 MicroPython stubs.",
+            "ESP8266 MicroPython stubs.",
+            "Raspberry Pi Pico / RP2040 / RP2350 MicroPython stubs.",
+            "STM32 / Pyboard MicroPython stubs.",
+            "SAMD21 / SAMD51 MicroPython stubs.",
+            "Unix MicroPython port stubs."
+          ],
+          "description": "MicroPython type stubs package installed for IntelliSense. 'auto' detects any mpremote-supported controller on connect."
+        },
+        "espMpremote.autoConfigureIntelliSense": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically configure .vscode/settings.json (Pylance/Pyright) for MicroPython autocomplete and stubs."
+        },
+        "espMpremote.baudrate": {
+          "type": "number",
+          "default": 115200,
+          "description": "Default serial baudrate for MicroPython boards."
+        },
+        "espMpremote.reconnectTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "description": "Delay in milliseconds before attempting to reconnect after an unexpected device disconnect. Set 0 to disable."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && npm run test:bridge && npm run test:env && npm run test:flows",
+    "test:bridge": "node scripts/test-bridge.mjs",
+    "test:env": "node scripts/test-env.mjs",
+    "test:flows": "node scripts/test-user-flows.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.0"
+  }
+}

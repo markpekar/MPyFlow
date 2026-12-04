@@ -6,7 +6,10 @@ import {
   ensureManagedEnvironment,
   ensureStubsPackage,
   getExistingManagedEnvironment,
+  getInstalledMpremoteVersion,
+  isMpremoteVersionTested,
   ManagedEnvironment,
+  MPREMOTE_PIP_SPEC,
   resolveStubsPackageForPlatform,
   SUPPORTED_STUBS_PACKAGES,
 } from "./env/EnvironmentManager";
@@ -307,6 +310,48 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
+  let versionPromptOpen = false;
+  /**
+   * Logs the mpremote version used by the sidecar and shows a notification if it is
+   * outside the tested range (e.g. user manually upgraded to a newer/preview release).
+   */
+  const checkMpremoteVersion = async (pythonPath: string): Promise<void> => {
+    const version = await getInstalledMpremoteVersion(pythonPath);
+    if (!version) {
+      safeLog("[env] mpremote is not installed in the active Python environment.");
+      return;
+    }
+    const tested = isMpremoteVersionTested(version);
+    safeLog(
+      `[env] mpremote ${version}, tested range: ${MPREMOTE_PIP_SPEC}` +
+        (tested ? "" : " — UNTESTED VERSION")
+    );
+
+    const ignoreKey = "mpremoteUntestedIgnoredVersion";
+    if (tested || versionPromptOpen || context.globalState.get<string>(ignoreKey) === version) {
+      return;
+    }
+
+    const installTested = "Install Tested Version";
+    const ignore = "Ignore for This Version";
+    versionPromptOpen = true;
+    try {
+      const action = await vscode.window.showWarningMessage(
+        `mpremote ${version} has not been tested with MPyFlow (tested: ${MPREMOTE_PIP_SPEC}). ` +
+          "Some features may not work.",
+        ...(currentEnv ? [installTested] : []),
+        ignore
+      );
+      if (action === installTested) {
+        await setupLocalEnvAndStartBridge(false, true);
+      } else if (action === ignore) {
+        await context.globalState.update(ignoreKey, version);
+      }
+    } finally {
+      versionPromptOpen = false;
+    }
+  };
+
   const startBridgeAndCheckDevices = async (): Promise<void> => {
     const cfg = vscode.workspace.getConfiguration("espMpremote");
     const autoIntelliSense = cfg.get<boolean>("autoConfigureIntelliSense", true);
@@ -338,9 +383,10 @@ export function activate(context: vscode.ExtensionContext): void {
       await explorerProvider.refreshDevices();
       updateStatusBar();
     }
+    void checkMpremoteVersion(currentEnv?.pythonPath ?? preferredPython);
   };
 
-  const setupLocalEnvAndStartBridge = async (force = false): Promise<void> => {
+  const setupLocalEnvAndStartBridge = async (force = false, explicit = false): Promise<void> => {
     const cfg = vscode.workspace.getConfiguration("espMpremote");
     const autoSetup = cfg.get<boolean>("autoSetupEnv", true);
     const autoDownloadPython = cfg.get<boolean>("autoDownloadPython", true);
@@ -348,7 +394,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const preferredPython = cfg.get<string>("pythonPath", "python");
     const stubsPackage = cfg.get<string>("stubsPackage", "auto");
 
-    if (!autoSetup && !force) {
+    if (!autoSetup && !force && !explicit) {
       bridge?.restart(preferredPython);
       explorerProvider.setInitializing(false);
       await explorerProvider.refreshDevices();
@@ -398,6 +444,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
       currentEnv = env;
       bridge?.restart(env.pythonPath);
+      void checkMpremoteVersion(env.pythonPath);
 
       if (autoIntelliSense || force) {
         applyIntelliSenseToWorkspaces(env, false);

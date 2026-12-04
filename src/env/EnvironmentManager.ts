@@ -5,6 +5,85 @@ import * as path from "node:path";
 
 export const UNIVERSAL_STUBS_PACKAGE = "micropython-stdlib-stubs";
 
+/**
+ * mpremote versions this extension has been verified against (bridge.py uses
+ * mpremote internals such as SerialTransport and the private mip._install_package).
+ *
+ * To adopt a new mpremote release:
+ *   1. Install it into .venv and run `npm test`.
+ *   2. Run `node scripts/test-hardware.mjs COMx` on real boards.
+ *   3. Raise MPREMOTE_TESTED_MAX_EXCLUSIVE and note it in CHANGELOG.md.
+ */
+export const MPREMOTE_TESTED_MIN = "1.29.0";
+/** Exclusive upper bound; pre-releases of this version (e.g. 1.30.0rc0) are excluded too. */
+export const MPREMOTE_TESTED_MAX_EXCLUSIVE = "1.30.0";
+/** pip requirement used when installing mpremote into the managed venv. */
+export const MPREMOTE_PIP_SPEC = `mpremote>=${MPREMOTE_TESTED_MIN},<${MPREMOTE_TESTED_MAX_EXCLUSIVE}`;
+
+/** Extracts the numeric release segment, e.g. "1.30.0rc0.post101" -> [1, 30, 0]. */
+function parseReleaseSegment(version: string): number[] | null {
+  const m = /^\s*v?(\d+(?:\.\d+)*)/i.exec(version || "");
+  if (!m) {
+    return null;
+  }
+  return m[1].split(".").map((n) => parseInt(n, 10));
+}
+
+function compareRelease(a: number[], b: number[]): number {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+  return 0;
+}
+
+/**
+ * True if `version` lies inside [MPREMOTE_TESTED_MIN, MPREMOTE_TESTED_MAX_EXCLUSIVE),
+ * following PEP 440 ordering for pre-releases (1.30.0rc0 < 1.30.0, 1.29.0rc1 < 1.29.0).
+ */
+export function isMpremoteVersionTested(
+  version: string,
+  min = MPREMOTE_TESTED_MIN,
+  maxExclusive = MPREMOTE_TESTED_MAX_EXCLUSIVE
+): boolean {
+  const rel = parseReleaseSegment(version);
+  const minRel = parseReleaseSegment(min);
+  const maxRel = parseReleaseSegment(maxExclusive);
+  if (!rel || !minRel || !maxRel) {
+    return false;
+  }
+  const suffix = version.trim().replace(/^v?\d+(?:\.\d+)*/i, "");
+  const isPreRelease = /^[.\-_]?(a|alpha|b|beta|c|rc|pre|preview|dev)/i.test(suffix);
+
+  const vsMin = compareRelease(rel, minRel);
+  if (vsMin < 0 || (vsMin === 0 && isPreRelease)) {
+    return false;
+  }
+  return compareRelease(rel, maxRel) < 0;
+}
+
+/** Returns the mpremote version installed for `pythonPath`, or null if it is not importable. */
+export async function getInstalledMpremoteVersion(pythonPath: string): Promise<string | null> {
+  try {
+    const res = await runProcess(pythonPath, [
+      "-c",
+      "import mpremote\n" +
+        "try:\n" +
+        "    from importlib.metadata import version\n" +
+        "    print(version('mpremote'))\n" +
+        "except Exception:\n" +
+        "    print(getattr(mpremote, '__version__', 'unknown'))\n",
+    ]);
+    const out = res.stdout.trim();
+    return res.code === 0 && out ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 export const SUPPORTED_STUBS_PACKAGES = [
   "auto",
   "micropython-stdlib-stubs",
@@ -448,9 +527,14 @@ export async function ensureManagedEnvironment(
     try {
       const marker = JSON.parse(fs.readFileSync(markerPath, "utf-8")) as EnvMarker;
       if (marker.version === MARKER_VERSION) {
-        const check = await runProcess(pythonPath, ["-c", "import mpremote"]);
-        if (check.code === 0) {
+        const installed = await getInstalledMpremoteVersion(pythonPath);
+        if (installed && isMpremoteVersionTested(installed)) {
           venvReady = true;
+        } else if (installed) {
+          log(
+            `[env] mpremote ${installed} is outside the tested range ` +
+              `(${MPREMOTE_PIP_SPEC}); reinstalling tested version...`
+          );
         }
       }
     } catch {
@@ -491,10 +575,10 @@ export async function ensureManagedEnvironment(
       }
     }
 
-    log(`[env] Installing mpremote into local Python venv...`);
+    log(`[env] Installing mpremote (${MPREMOTE_PIP_SPEC}) into local Python venv...`);
     const mpRes = await runProcess(
       pythonPath,
-      ["-m", "pip", "install", "--upgrade", "--disable-pip-version-check", "mpremote"],
+      ["-m", "pip", "install", "--upgrade", "--disable-pip-version-check", MPREMOTE_PIP_SPEC],
       log
     );
     if (mpRes.code !== 0) {

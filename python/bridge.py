@@ -29,8 +29,10 @@ os.dup2(2, 1)
 sys.stdout = sys.stderr
 
 try:
+    from serial import SerialException  # type: ignore
     from serial.tools import list_ports  # type: ignore
 except Exception:
+    SerialException = type("SerialException", (Exception,), {})  # type: ignore
     list_ports = None  # type: ignore
 
 try:
@@ -434,16 +436,90 @@ class RealSerialSession:
         self.port = port
         self.baudrate = baudrate
         self.transport = SerialTransport(port, baudrate=baudrate, wait=0)
-        # Ensure short read timeout so repl_reader stays responsive (~20ms)
+        # Use a balanced serial read timeout (2.0s) so mpremote's serial.read(2) handshakes
+        # (raw-paste 'R\x01', window size, 'OK') never truncate prematurely on
+        # slow/busy boards, while still failing quickly if the board stops responding.
+        # (read_repl_chunk checks ser.in_waiting first so it never blocks.)
         if hasattr(self.transport, "serial") and self.transport.serial is not None:
-            self.transport.serial.timeout = 0.02
+            self.transport.serial.timeout = 2.0
+
+    def _drain_input(self, max_bytes: int = 65536, max_seconds: float = 0.2) -> None:
+        ser = getattr(self.transport, "serial", None)
+        if ser is None or not ser.is_open:
+            return
+        deadline = time.monotonic() + max_seconds
+        total = 0
+        while total < max_bytes and time.monotonic() < deadline:
+            n = ser.in_waiting
+            if n <= 0:
+                break
+            chunk = ser.read(min(n, max_bytes - total))
+            if not chunk:
+                break
+            total += len(chunk)
+
+    def _enter_raw_repl_robust(self, max_attempts: int = 3) -> None:
+        """Enter raw REPL reliably even if the board just reset on port open,
+        is running a busy main.py loop, or was left in paste/raw-REPL mode."""
+        ser = getattr(self.transport, "serial", None)
+        if ser is not None:
+            ser.timeout = 2.0
+
+        timeouts = (1.5, 2.0, 2.5)
+        last_err: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                if ser is not None and ser.is_open:
+                    # On later retries, send Ctrl-B first in case the board is stuck in raw REPL
+                    if attempt >= 2:
+                        ser.write(b"\r\x02")
+                        ser.flush()
+                        time.sleep(0.05)
+                    # Interrupt any running script (main.py) or paste mode before Ctrl-A
+                    ser.write(b"\r\x03\x03")
+                    ser.flush()
+                    time.sleep(0.05 if attempt == 0 else 0.15)
+                    self._drain_input()
+
+                timeout_overall = timeouts[min(attempt, len(timeouts) - 1)]
+                self.transport.enter_raw_repl(
+                    soft_reset=False, timeout_overall=timeout_overall
+                )
+                return
+            except Exception as exc:
+                last_err = exc
+                log(
+                    f"enter_raw_repl attempt {attempt + 1}/{max_attempts} failed: {exc}"
+                )
+                if attempt + 1 < max_attempts:
+                    # Give a rebooting ESP32 (e.g. CH343/CH340 DTR/RTS reset on open) time to finish boot
+                    time.sleep(0.2)
+
+        if last_err is not None:
+            raise last_err
 
     def _in_raw_repl(self, fn: Callable[[], Any]) -> Any:
-        self.transport.enter_raw_repl(soft_reset=False)
+        self._enter_raw_repl_robust()
+        failed = False
         try:
             return fn()
+        except Exception:
+            failed = True
+            raise
         finally:
-            self.transport.exit_raw_repl()
+            ser = getattr(self.transport, "serial", None)
+            if failed and ser is not None and ser.is_open:
+                try:
+                    # Unstick raw-paste mode (Ctrl-D) and interrupt any partial command (Ctrl-C)
+                    ser.write(b"\x04\r\x03\x03")
+                    ser.flush()
+                    time.sleep(0.05)
+                except Exception:
+                    pass
+            try:
+                self.transport.exit_raw_repl()
+            except Exception:
+                pass
 
     def listdir(self, path: str) -> List[Dict[str, Any]]:
         norm = "/" if not path else ("/" + path.lstrip("/"))
@@ -472,7 +548,7 @@ class RealSerialSession:
 
     def read_file(self, path: str) -> bytes:
         norm = "/" + path.lstrip("/")
-        return self._in_raw_repl(lambda: self.transport.fs_readfile(norm))
+        return self._in_raw_repl(lambda: self.transport.fs_readfile(norm, chunk_size=512))
 
     def write_file(self, path: str, data: bytes) -> None:
         norm = "/" + path.lstrip("/")
@@ -559,7 +635,15 @@ class RealSerialSession:
                     on_output(clean.decode("utf-8", errors="replace"))
 
             self.transport.exec_raw_no_follow(code)
-            _, err_bytes = self.transport.follow(timeout=None, data_consumer=_consumer)
+            # Wait indefinitely for stdout (supports infinite loops), but bound stderr EOF to 5s
+            # so a board that disconnects right after finishing never hangs forever.
+            data = self.transport.read_until(1, b"\x04", timeout=None, data_consumer=_consumer)
+            if not data.endswith(b"\x04"):
+                raise RuntimeError("Device disconnected while waiting for script output")
+            err_bytes = self.transport.read_until(1, b"\x04", timeout=5)
+            if not err_bytes.endswith(b"\x04"):
+                raise RuntimeError("Timeout waiting for script error trailer from device")
+            err_bytes = err_bytes[:-1]
             return (
                 collected.decode("utf-8", errors="replace"),
                 err_bytes.decode("utf-8", errors="replace"),
@@ -572,7 +656,7 @@ class RealSerialSession:
         self.transport.serial.flush()
 
     def hard_reset(self) -> None:
-        self.transport.enter_raw_repl(soft_reset=False)
+        self._enter_raw_repl_robust()
         try:
             self.transport.exec_raw_no_follow("import machine; machine.reset()")
         finally:
@@ -887,6 +971,19 @@ def dispatch_request(req: Dict[str, Any]) -> None:
 
     except Exception as exc:
         log(f"Error handling {method}: {exc}")
+        if isinstance(exc, SerialException) and isinstance(state.session, RealSerialSession):
+            dropped_port = state.port
+            state.stop_repl_reader()
+            try:
+                state.session.close()
+            except Exception:
+                pass
+            state.session = None
+            state.port = None
+            send_notification(
+                "device/state",
+                {"state": "offline", "port": dropped_port, "unexpected": True},
+            )
         if req_id is not None:
             send_error(req_id, -32000, str(exc))
 

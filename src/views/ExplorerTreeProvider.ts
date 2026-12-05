@@ -63,10 +63,13 @@ export class DeviceTreeItem extends vscode.TreeItem {
   }
 }
 
+export type RunningCacheState = "none" | "cached" | "uncached";
+
 export class DeviceFileTreeItem extends vscode.TreeItem {
   constructor(
     public readonly entry: DeviceFileEntry,
-    public readonly isRunning = false
+    public readonly isRunning = false,
+    public readonly runningCacheState: RunningCacheState = "none"
   ) {
     super(
       entry.name,
@@ -75,22 +78,45 @@ export class DeviceFileTreeItem extends vscode.TreeItem {
         : vscode.TreeItemCollapsibleState.None
     );
 
-    this.tooltip = `${entry.path} (${entry.isDir ? "directory" : `${entry.size} bytes`})${isRunning ? " — Running" : ""}`;
+    const isUncachedWhileRunning = !isRunning && runningCacheState === "uncached";
+    const isCachedWhileRunning = !isRunning && runningCacheState === "cached";
+
+    this.tooltip = `${entry.path} (${entry.isDir ? "directory" : `${entry.size} bytes`})${
+      isRunning
+        ? " — Running"
+        : isUncachedWhileRunning
+          ? entry.isDir
+            ? "\nNot cached — expanding will ask to stop the running script"
+            : "\nNot cached — clicking will ask to stop the running script to read from board"
+          : isCachedWhileRunning
+            ? entry.isDir
+              ? "\nCached — expands without stopping the running script"
+              : "\nCached — opens without stopping the running script"
+            : ""
+    }`;
     this.description = entry.isDir
-      ? ""
+      ? isUncachedWhileRunning
+        ? "stops script"
+        : ""
       : isRunning
         ? `● running • ${entry.size} B`
-        : `${entry.size} B`;
+        : isUncachedWhileRunning
+          ? `${entry.size} B • stops script`
+          : `${entry.size} B`;
     this.contextValue = entry.isDir
       ? "device-dir"
       : isRunning
         ? "device-file-running"
         : "device-file";
     this.iconPath = entry.isDir
-      ? new vscode.ThemeIcon("folder")
+      ? isUncachedWhileRunning
+        ? new vscode.ThemeIcon("folder", new vscode.ThemeColor("disabledForeground"))
+        : new vscode.ThemeIcon("folder")
       : isRunning
         ? new vscode.ThemeIcon("sync~spin", new vscode.ThemeColor("charts.green"))
-        : new vscode.ThemeIcon("file-code");
+        : isUncachedWhileRunning
+          ? new vscode.ThemeIcon("file-code", new vscode.ThemeColor("disabledForeground"))
+          : new vscode.ThemeIcon("file-code");
 
     if (!entry.isDir) {
       this.command = {
@@ -178,7 +204,11 @@ export class ExplorerTreeProvider
   private runningFileKey: string | null = null;
   private boardDirCache = new Map<string, DeviceFileEntry[]>();
 
-  constructor(private readonly bridge: MpremoteBridge) {
+  constructor(
+    private readonly bridge: MpremoteBridge,
+    private readonly isBoardFileCached?: (remotePath: string) => boolean,
+    private readonly confirmStopRunningScript?: (actionDescription: string) => Promise<boolean>
+  ) {
     this.bridge.on("deviceState", () => {
       const currentPort = this.bridge.currentPort;
       if (currentPort !== this.lastConnectedPort) {
@@ -389,19 +419,38 @@ export class ExplorerTreeProvider
     if (!this.bridge.currentPort) {
       return [];
     }
-    const mapEntries = (entries: DeviceFileEntry[]) =>
-      entries.map(
-        (entry) =>
-          new DeviceFileTreeItem(
-            entry,
-            !entry.isDir && this.runningFileKey === `board:${entry.path}`
-          )
-      );
+    const mapEntries = (entries: DeviceFileEntry[]) => {
+      const scriptRunning = this.runningFileKey !== null;
+      return entries.map((entry) => {
+        const isRunning = !entry.isDir && this.runningFileKey === `board:${entry.path}`;
+        let runningCacheState: RunningCacheState = "none";
+        if (scriptRunning && !isRunning) {
+          if (entry.isDir) {
+            runningCacheState = this.boardDirCache.has(entry.path) ? "cached" : "uncached";
+          } else if (this.isBoardFileCached) {
+            runningCacheState = this.isBoardFileCached(entry.path) ? "cached" : "uncached";
+          }
+        }
+        return new DeviceFileTreeItem(entry, isRunning, runningCacheState);
+      });
+    };
 
     // Use cached listing when available so toggling running state never blocks on serial port_lock
     const cached = this.boardDirCache.get(dirPath);
     if (cached) {
       return mapEntries(cached);
+    }
+
+    if (this.runningFileKey !== null && this.confirmStopRunningScript) {
+      const proceed = await this.confirmStopRunningScript(`Listing '${dirPath}' on the board`);
+      if (!proceed) {
+        const hint = new vscode.TreeItem(
+          "Script running — stop script to expand folder",
+          vscode.TreeItemCollapsibleState.None
+        );
+        hint.iconPath = new vscode.ThemeIcon("info");
+        return [hint];
+      }
     }
 
     try {
@@ -477,6 +526,15 @@ export class ExplorerTreeProvider
         return;
       }
 
+      if (this.confirmStopRunningScript) {
+        const proceed = await this.confirmStopRunningScript(
+          `Copying ${sourcePaths.length} item(s) to the board`
+        );
+        if (!proceed) {
+          return;
+        }
+      }
+
       let copiedCount = 0;
       try {
         await vscode.window.withProgress(
@@ -515,6 +573,15 @@ export class ExplorerTreeProvider
             "Connect a MicroPython device first to copy files from it."
           );
           return;
+        }
+
+        if (this.confirmStopRunningScript) {
+          const proceed = await this.confirmStopRunningScript(
+            `Copying ${boardItems.length} item(s) from the board`
+          );
+          if (!proceed) {
+            return;
+          }
         }
 
         let copiedCount = 0;

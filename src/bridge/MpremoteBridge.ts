@@ -297,16 +297,24 @@ export class MpremoteBridge extends EventEmitter {
     return res.entries;
   }
 
-  public async readFile(path: string): Promise<Buffer> {
-    const res = await this.request<{ contentBase64: string }>("fs/read", { path });
+  public async readFile(path: string, timeoutMs = 30000): Promise<Buffer> {
+    const res = await this.request<{ contentBase64: string }>("fs/read", { path }, timeoutMs);
     return Buffer.from(res.contentBase64, "base64");
   }
 
-  public async writeFile(path: string, content: Buffer): Promise<{ ok: boolean; bytes: number }> {
-    return this.request<{ ok: boolean; bytes: number }>("fs/write", {
-      path,
-      contentBase64: content.toString("base64"),
-    });
+  public async writeFile(
+    path: string,
+    content: Buffer,
+    timeoutMs = 30000
+  ): Promise<{ ok: boolean; bytes: number }> {
+    return this.request<{ ok: boolean; bytes: number }>(
+      "fs/write",
+      {
+        path,
+        contentBase64: content.toString("base64"),
+      },
+      timeoutMs
+    );
   }
 
   public async removeFile(path: string): Promise<void> {

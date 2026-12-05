@@ -96,22 +96,88 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const openBoardFileInCache = async (remotePath: string, content?: Buffer): Promise<void> => {
+  const getBoardCachePath = (
+    remotePath: string
+  ): { cleanRemote: string; localCachePath: string } | null => {
     if (!bridge?.currentPort) {
-      return;
+      return null;
     }
     const cleanRemote = remotePath.startsWith("/") ? remotePath : `/${remotePath}`;
     const safePortDir = bridge.currentPort.replace(/[^a-zA-Z0-9._-]/g, "_");
     const relSegments = cleanRemote.split("/").filter(Boolean);
-    const localCachePath = path.join(boardCacheRoot, safePortDir, ...relSegments);
+    return {
+      cleanRemote,
+      localCachePath: path.join(boardCacheRoot, safePortDir, ...relSegments),
+    };
+  };
+
+  const isBoardFileCached = (remotePath: string): boolean => {
+    const resolved = getBoardCachePath(remotePath);
+    if (!resolved) {
+      return false;
+    }
+    try {
+      return fs.existsSync(resolved.localCachePath) && fs.statSync(resolved.localCachePath).isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  const confirmStopRunningScript = async (
+    actionDescription: string,
+    confirmLabel = "Stop & Continue"
+  ): Promise<boolean> => {
+    if (!activeExecPromise) {
+      return true;
+    }
+    const choice = await vscode.window.showWarningMessage(
+      `${actionDescription} will stop the currently running script.`,
+      { modal: true },
+      confirmLabel
+    );
+    if (choice !== confirmLabel) {
+      return false;
+    }
+    await stopRunningTaskIfAny();
+    return true;
+  };
+
+  const openBoardFileInCache = async (
+    remotePath: string,
+    content?: Buffer,
+    preferCacheIfRunning = false
+  ): Promise<void> => {
+    const resolved = getBoardCachePath(remotePath);
+    if (!resolved) {
+      return;
+    }
+    const { cleanRemote, localCachePath } = resolved;
 
     if (currentEnv) {
       writeBoardCachePyrightConfig(currentEnv);
     }
 
-    const data = content ?? (await bridge.readFile(cleanRemote));
-    fs.mkdirSync(path.dirname(localCachePath), { recursive: true });
-    fs.writeFileSync(localCachePath, data);
+    let openedFromCacheWhileRunning = false;
+    if (content !== undefined) {
+      fs.mkdirSync(path.dirname(localCachePath), { recursive: true });
+      fs.writeFileSync(localCachePath, content);
+    } else if (preferCacheIfRunning && activeExecPromise && isBoardFileCached(cleanRemote)) {
+      // Reuse existing shadow cache so viewing an already-opened file does not interrupt a running script
+      openedFromCacheWhileRunning = true;
+    } else {
+      if (
+        !(await confirmStopRunningScript(
+          `Opening '${cleanRemote}' from the board`,
+          "Stop & Open"
+        ))
+      ) {
+        return;
+      }
+      const data = await bridge!.readFile(cleanRemote);
+      fs.mkdirSync(path.dirname(localCachePath), { recursive: true });
+      fs.writeFileSync(localCachePath, data);
+    }
+
     boardCacheToRemote.set(normalizeFsKey(localCachePath), cleanRemote);
 
     const uri = vscode.Uri.file(localCachePath);
@@ -119,6 +185,13 @@ export function activate(context: vscode.ExtensionContext): void {
       preview: false,
       preserveFocus: false,
     });
+
+    if (openedFromCacheWhileRunning) {
+      vscode.window.setStatusBarMessage(
+        `$(history) Opened cached ${cleanRemote} (script still running)`,
+        4000
+      );
+    }
   };
 
   // Auto-upload cached board files back to the connected board on Ctrl+S
@@ -138,7 +211,19 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       try {
-        await stopRunningTaskIfAny();
+        if (activeExecPromise) {
+          const proceed = await confirmStopRunningScript(
+            `Saving '${remotePath}' to the board`,
+            "Stop & Save"
+          );
+          if (!proceed) {
+            vscode.window.setStatusBarMessage(
+              `Saved '${remotePath}' locally only (script still running)`,
+              4000
+            );
+            return;
+          }
+        }
         const content = Buffer.from(doc.getText(), "utf-8");
         const res = await bridge.writeFile(remotePath, content);
         explorerProvider.refreshBoardFiles();
@@ -162,7 +247,11 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // Unified Explorer Tree View with Drag & Drop (Repository -> On Board)
-  const explorerProvider = new ExplorerTreeProvider(bridge);
+  const explorerProvider = new ExplorerTreeProvider(
+    bridge,
+    isBoardFileCached,
+    confirmStopRunningScript
+  );
   const explorerTreeView = vscode.window.createTreeView("espMpremote.explorer", {
     treeDataProvider: explorerProvider,
     dragAndDropController: explorerProvider,
@@ -709,7 +798,13 @@ export function activate(context: vscode.ExtensionContext): void {
       await explorerProvider.refreshDevices();
     }),
 
-    vscode.commands.registerCommand("espMpremote.refreshFiles", () => {
+    vscode.commands.registerCommand("espMpremote.refreshFiles", async () => {
+      if (activeExecPromise) {
+        const proceed = await confirmStopRunningScript("Refreshing board files");
+        if (!proceed) {
+          return;
+        }
+      }
       explorerProvider.refreshBoardFiles();
     }),
 
@@ -750,6 +845,9 @@ export function activate(context: vscode.ExtensionContext): void {
               ? `/${cleanName}`
               : `${parentDir.replace(/\/+$/, "")}/${cleanName}`;
           try {
+            if (!(await confirmStopRunningScript(`Creating '${remotePath}' on the board`))) {
+              return;
+            }
             await bridge.writeFile(remotePath, Buffer.alloc(0));
             explorerProvider.refreshBoardFiles();
             await openBoardFileInCache(remotePath, Buffer.alloc(0));
@@ -820,6 +918,9 @@ export function activate(context: vscode.ExtensionContext): void {
               ? `/${cleanName}`
               : `${parentDir.replace(/\/+$/, "")}/${cleanName}`;
           try {
+            if (!(await confirmStopRunningScript(`Creating folder '${remotePath}' on the board`))) {
+              return;
+            }
             await bridge.mkdir(remotePath);
             explorerProvider.refreshBoardFiles();
           } catch (err) {
@@ -964,6 +1065,14 @@ export function activate(context: vscode.ExtensionContext): void {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           safeLog(`[ext] Failed to connect to ${targetPort}: ${msg}`);
+          // Clean up half-open connection if device/connect succeeded but device/info failed
+          if (bridge.currentPort === targetPort) {
+            try {
+              await bridge.disconnect();
+            } catch {
+              // ignore cleanup errors
+            }
+          }
           const needsSetup = /mpremote|sidecar|ENOENT|not installed/i.test(msg);
           if (needsSetup) {
             const action = await vscode.window.showErrorMessage(
@@ -1107,6 +1216,9 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         const pkg = pkgInput.trim();
 
+        if (!(await confirmStopRunningScript(`Installing '${pkg}' via mip`))) {
+          return;
+        }
         await stopRunningTaskIfAny();
 
         output.show(true);
@@ -1159,6 +1271,9 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
+      if (!(await confirmStopRunningScript(`Uploading '${wsFolder.name}' to the board`))) {
+        return;
+      }
       await stopRunningTaskIfAny();
       output.show(true);
       safeLog(`--- Syncing project '${wsFolder.name}' -> ${bridge.currentPort} ---`);
@@ -1201,8 +1316,11 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
+      const stopNote = activeExecPromise
+        ? "\n\nThis will also stop the currently running script."
+        : "";
       const confirm = await vscode.window.showWarningMessage(
-        `Download files from ${bridge.currentPort} into '${wsFolder.name}'? Changed local files with matching names will be overwritten.`,
+        `Download files from ${bridge.currentPort} into '${wsFolder.name}'? Changed local files with matching names will be overwritten.${stopNote}`,
         { modal: true },
         "Download"
       );
@@ -1258,6 +1376,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
       const start = Date.now();
       try {
+        if (!(await confirmStopRunningScript(`Uploading '${remotePath}' to the board`))) {
+          return;
+        }
         const res = await bridge.writeFile(remotePath, content);
         const elapsed = Date.now() - start;
         explorerProvider.refreshBoardFiles();
@@ -1277,8 +1398,9 @@ export function activate(context: vscode.ExtensionContext): void {
           return;
         }
         try {
-          // Opens via local file:// shadow cache so Pylance semantic highlighting & MicroPython IntelliSense work fully; Ctrl+S auto-uploads to board
-          await openBoardFileInCache(item.entry.path);
+          // Opens via local file:// shadow cache so Pylance semantic highlighting & MicroPython IntelliSense work fully; Ctrl+S auto-uploads to board.
+          // If a script is running and a cached copy already exists, open it without interrupting the script; otherwise stop and read from board.
+          await openBoardFileInCache(item.entry.path, undefined, true);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           vscode.window.showErrorMessage(`Failed to read ${item.entry.path}: ${msg}`);
@@ -1292,8 +1414,11 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!bridge?.currentPort || !item) {
           return;
         }
+        const stopNote = activeExecPromise
+          ? "\n\nThis will also stop the currently running script."
+          : "";
         const confirm = await vscode.window.showWarningMessage(
-          `Delete '${item.entry.path}' from ${bridge.currentPort}?`,
+          `Delete '${item.entry.path}' from ${bridge.currentPort}?${stopNote}`,
           { modal: true },
           "Delete"
         );
@@ -1305,6 +1430,15 @@ export function activate(context: vscode.ExtensionContext): void {
             await stopRunningTaskIfAny();
           }
           await bridge.removeFile(item.entry.path);
+          const cached = getBoardCachePath(item.entry.path);
+          if (cached) {
+            try {
+              fs.rmSync(cached.localCachePath, { recursive: true, force: true });
+              boardCacheToRemote.delete(normalizeFsKey(cached.localCachePath));
+            } catch {
+              // ignore cache cleanup errors
+            }
+          }
           explorerProvider.refreshBoardFiles();
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1336,8 +1470,8 @@ export function activate(context: vscode.ExtensionContext): void {
           const newPath =
             parent === "/" ? `/${nextName.trim()}` : `${parent}/${nextName.trim()}`;
           try {
-            if (activeExecPromise) {
-              await stopRunningTaskIfAny();
+            if (!(await confirmStopRunningScript(`Renaming '${item.entry.path}' on the board`))) {
+              return;
             }
             await bridge.renameFile(item.entry.path, newPath);
             explorerProvider.refreshBoardFiles();
@@ -1380,6 +1514,9 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       try {
+        if (!(await confirmStopRunningScript("Soft-resetting the board", "Stop & Reset"))) {
+          return;
+        }
         await bridge.softReset();
         explorerProvider.refreshBoardFiles();
         vscode.window.showInformationMessage(`Soft reset sent to ${bridge.currentPort}.`);
@@ -1394,6 +1531,9 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       try {
+        if (!(await confirmStopRunningScript("Hard-resetting the board", "Stop & Reset"))) {
+          return;
+        }
         await bridge.hardReset();
         explorerProvider.refreshBoardFiles();
         vscode.window.showInformationMessage(

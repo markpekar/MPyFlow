@@ -32,6 +32,7 @@ let activeTerminalListeners = [];
 let createdTerminals = [];
 let outputLog = "";
 let errorMessages = [];
+let warningMessages = [];
 
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
@@ -165,7 +166,10 @@ Module._load = function (request, parent, isMain) {
         showInputBox: async () => nextInputBoxValue,
         withProgress: async (_opts, fn) => fn({ report: () => {} }),
         showInformationMessage: async () => undefined,
-        showWarningMessage: async () => nextWarningAnswer,
+        showWarningMessage: async (m) => {
+          warningMessages.push(m);
+          return nextWarningAnswer;
+        },
         showErrorMessage: async (m) => {
           errorMessages.push(m);
           return undefined;
@@ -362,7 +366,134 @@ async function run() {
     assert.equal(contexts["espMpremote.isScriptRunning"], false, "Ctrl+C in terminal should stop running script");
     console.log("[Flow 6] Terminal interactive input()/output, Open REPL & Ctrl+C stop OK");
 
-    // Flow 7: Disconnect WITHOUT stopping a running script first!
+    // Flow 7: Running-script dimming & confirmations (open, expand folder, newFolder, DnD, delete, softReset)
+    await commands["espMpremote.refreshFiles"](); // clear boardDirCache so /lib is uncached
+    await tree.getChildren(boardSection); // populate root listing only
+
+    const runLoopOpen = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+
+    // 7a. Uncached file & uncached folder are visually dimmed with "stops script" hint
+    const duringLoopItems = await tree.getChildren(boardSection);
+    const dimmedQuickB = duringLoopItems.find((f) => f.label === "quick_b.py");
+    assert.equal(dimmedQuickB.iconPath?.color?.id, "disabledForeground", "Uncached file should be dimmed while script runs");
+    assert.ok(String(dimmedQuickB.description).includes("stops script"), "Uncached file should hint it stops script");
+
+    const dimmedLib = duringLoopItems.find((f) => f.label === "lib");
+    assert.equal(dimmedLib.iconPath?.color?.id, "disabledForeground", "Uncached folder should be dimmed while script runs");
+    assert.ok(String(dimmedLib.description).includes("stops script"), "Uncached folder should hint it stops script");
+
+    // 7b. Expanding uncached folder -> Cancel keeps script running & returns hint
+    nextWarningAnswer = undefined;
+    const cancelledLibChildren = await tree.getChildren(dimmedLib);
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Cancelling folder expand must keep script running");
+    assert.ok(
+      String(cancelledLibChildren[0]?.label).includes("Script running"),
+      "Cancelled folder expand should return script-running placeholder"
+    );
+
+    // 7c. Opening uncached file -> Cancel keeps script running, Confirm stops & opens
+    nextWarningAnswer = undefined;
+    await commands["espMpremote.openDeviceFile"](quickB);
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Cancelling Stop & Open must keep script running");
+
+    nextWarningAnswer = "Stop & Open";
+    const tOpen = performance.now();
+    await commands["espMpremote.openDeviceFile"](quickB);
+    await runLoopOpen;
+    const openMs = performance.now() - tOpen;
+    assert.ok(openMs < 3000, `openDeviceFile (cache miss) while running took too long: ${openMs}ms`);
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Confirming Stop & Open should stop running script");
+
+    // 7d. Opening ALREADY-cached file -> NOT dimmed, opens without prompt & without stopping script
+    const runLoopCached = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    const duringLoopItems2 = await tree.getChildren(boardSection);
+    const cachedQuickB = duringLoopItems2.find((f) => f.label === "quick_b.py");
+    assert.equal(cachedQuickB.iconPath?.color, undefined, "Cached file should NOT be dimmed while script runs");
+    warningMessages.length = 0;
+    await commands["espMpremote.openDeviceFile"](quickB);
+    assert.equal(warningMessages.length, 0, "Cached open should not prompt a warning");
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Cached open must NOT stop running script");
+
+    // 7e. Expanding uncached folder -> Confirm stops script & lists folder
+    nextWarningAnswer = "Stop & Continue";
+    const expandedLib = await tree.getChildren(dimmedLib);
+    await runLoopCached;
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Confirming folder expand should stop running script");
+    assert.ok(expandedLib.some((f) => f.label.includes("umqtt")), "Expanded /lib should list its files");
+
+    // 7f. New folder on board while script runs -> Cancel keeps running, Confirm stops & creates
+    const runLoopMkdir = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    nextInputBoxValue = "run_test_dir";
+    nextWarningAnswer = undefined; // Cancel
+    await commands["espMpremote.newFolder"](boardSection);
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Cancelling newFolder must keep script running");
+
+    nextInputBoxValue = "run_test_dir";
+    nextWarningAnswer = "Stop & Continue";
+    await commands["espMpremote.newFolder"](boardSection);
+    await runLoopMkdir;
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Confirming newFolder should stop script");
+    const boardAfterMkdir = await tree.getChildren(boardSection);
+    const runTestDirItem = boardAfterMkdir.find((f) => f.label === "run_test_dir");
+    assert.ok(runTestDirItem, "run_test_dir should be created after confirming");
+
+    // 7g. Drag & Drop (Repo -> Board) while script runs -> Cancel keeps running, Confirm stops & copies
+    const runLoopDnd = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    const storeDnd = new Map();
+    const dtDnd = { set: (k, v) => storeDnd.set(k, v), get: (k) => storeDnd.get(k) };
+    dnd.handleDrag([localHello], dtDnd);
+    nextWarningAnswer = undefined; // Cancel
+    await dnd.handleDrop(runTestDirItem, dtDnd);
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Cancelling DnD must keep script running");
+
+    nextWarningAnswer = "Stop & Continue";
+    await dnd.handleDrop(runTestDirItem, dtDnd);
+    await runLoopDnd;
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Confirming DnD should stop script");
+    const copiedChildren = await tree.getChildren(runTestDirItem);
+    assert.ok(copiedChildren.some((f) => f.label === "local_hello.py"), "DnD should have copied local_hello.py");
+
+    // 7h. Delete on board while script runs -> single modal includes stop-script note, Confirm stops & deletes
+    const runLoopDel = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    warningMessages.length = 0;
+    nextWarningAnswer = "Delete";
+    await commands["espMpremote.deleteDeviceFile"](runTestDirItem);
+    await runLoopDel;
+    assert.equal(warningMessages.length, 1, "Delete while running should show a single confirmation dialog");
+    assert.ok(
+      warningMessages[0].includes("stop the currently running script"),
+      `Delete dialog should mention stopping script, got: ${warningMessages[0]}`
+    );
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Confirming delete should stop script");
+    const boardAfterDel = await tree.getChildren(boardSection);
+    assert.ok(!boardAfterDel.some((f) => f.label === "run_test_dir"), "run_test_dir should be deleted");
+
+    // 7i. Soft reset while script runs -> Cancel keeps running, Confirm stops & resets
+    const runLoopReset = commands["espMpremote.runTreeFile"](loopA);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    nextWarningAnswer = undefined; // Cancel
+    await commands["espMpremote.softReset"]();
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Cancelling softReset must keep script running");
+
+    nextWarningAnswer = "Stop & Reset";
+    await commands["espMpremote.softReset"]();
+    await runLoopReset;
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Confirming softReset should stop script");
+    assert.equal(errorMessages.length, 0, `Unexpected errors in Flow 7: ${errorMessages.join("; ")}`);
+    console.log("[Flow 7] Running-script dimming & confirmations (open, expand, mkdir, DnD, delete, reset) OK");
+
+    // Flow 8: Disconnect WITHOUT stopping a running script first!
     const runLoop4 = commands["espMpremote.runTreeFile"](loopA);
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(contexts["espMpremote.isScriptRunning"], true);
@@ -373,17 +504,17 @@ async function run() {
     assert.ok(discMs < 3000, `Disconnect while running took too long: ${discMs}ms`);
     assert.equal(contexts["espMpremote.hasConnectedDevice"], false);
     assert.equal(contexts["espMpremote.isScriptRunning"], false);
-    console.log(`[Flow 7] Disconnect without stopping script first OK (${discMs.toFixed(0)} ms)`);
+    console.log(`[Flow 8] Disconnect without stopping script first OK (${discMs.toFixed(0)} ms)`);
 
-    // Flow 8: Graceful deactivate (no 'Channel has been closed' errors)
+    // Flow 9: Graceful deactivate (no 'Channel has been closed' errors)
     for (const sub of ctx.subscriptions) {
       sub.dispose();
     }
     ext.deactivate();
     assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
-    console.log("[Flow 8] Graceful deactivate with zero errors OK");
+    console.log("[Flow 9] Graceful deactivate with zero errors OK");
 
-    console.log("\nALL 8 USER-FLOW TESTS PASSED.");
+    console.log("\nALL 9 USER-FLOW TESTS PASSED.");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

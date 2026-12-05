@@ -83,7 +83,7 @@
       {
         "command": "espMpremote.openRepl",
         "category": "MPyFlow",
-        "title": "Open REPL Terminal — Launch interactive MicroPython console on connected board",
+        "title": "Open REPL Terminal — Launch interactive MicroPython console (stops running script)",
         "icon": "$(terminal)"
       },
       {
@@ -128,7 +128,7 @@
       {
         "command": "espMpremote.uploadActiveFile",
         "category": "MPyFlow",
-        "title": "Upload Active File — Copy current file to connected board filesystem",
+        "title": "Upload Active File — Copy current file to connected board (stops running script)",
         "icon": "$(cloud-upload)"
       },
       {
@@ -148,7 +148,7 @@
       {
         "command": "espMpremote.refreshFiles",
         "category": "MPyFlow",
-        "title": "Refresh Board Files — Reload file tree from connected board",
+        "title": "Refresh Board Files — Reload file tree from connected board (stops running script)",
         "icon": "$(refresh)"
       },
       {
@@ -160,13 +160,13 @@
       {
         "command": "espMpremote.newFile",
         "category": "MPyFlow",
-        "title": "New File — Create a new file in this directory",
+        "title": "New File — Create a new file in this directory (stops running script on board)",
         "icon": "$(new-file)"
       },
       {
         "command": "espMpremote.newFolder",
         "category": "MPyFlow",
-        "title": "New Folder — Create a new folder in this directory",
+        "title": "New Folder — Create a new folder in this directory (stops running script on board)",
         "icon": "$(new-folder)"
       },
       {
@@ -177,7 +177,7 @@
       {
         "command": "espMpremote.deleteDeviceFile",
         "category": "MPyFlow",
-        "title": "Delete from Board — Permanently remove this item from board",
+        "title": "Delete from Board — Permanently remove this item from board (stops running script)",
         "icon": "$(trash)"
       },
       {
@@ -189,7 +189,7 @@
       {
         "command": "espMpremote.renameItem",
         "category": "MPyFlow",
-        "title": "Rename — Rename this file or folder",
+        "title": "Rename — Rename this file or folder (stops running script on board)",
         "icon": "$(edit)"
       },
       {
@@ -202,13 +202,13 @@
       {
         "command": "espMpremote.softReset",
         "category": "MPyFlow",
-        "title": "Soft Reset Device — Reboot MicroPython interpreter (Ctrl+D)",
+        "title": "Soft Reset Device — Reboot MicroPython interpreter (Ctrl+D, stops running script)",
         "icon": "$(debug-restart)"
       },
       {
         "command": "espMpremote.hardReset",
         "category": "MPyFlow",
-        "title": "Hard Reset Device — Hardware reboot microcontroller (machine.reset())",
+        "title": "Hard Reset Device — Hardware reboot microcontroller (machine.reset(), stops running script)",
         "icon": "$(zap)"
       },
       {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2
+
+- Fixed `fs/read` RPC timeouts and hardened raw REPL entry (`_enter_raw_repl_robust`, 512-byte read chunks, 2s serial read timeout, 30s `fs/read` & `fs/write` RPC timeouts, and 5s stderr EOF timeout).
+- Immediate `offline` state transition on `SerialException` (USB unplug) during any RPC or running script.
+- Cache-first opening of board files while a script is running: cached files open instantly without interrupting execution; uncached files and folders are visually dimmed (`stops script`) and prompt for confirmation (`Stop & Open` / `Stop & Continue`) before stopping the script.
+- Added consistent stop-running-script confirmations and command hints across board operations (Refresh, New File/Folder, Rename, Delete, Drag & Drop, Upload, Save, Soft/Hard Reset, `mip install`, Sync).
+
 ## 0.1.1
 
 - `mpremote` is now pinned to the tested range (`mpremote>=1.29.0,<1.30.0`) instead of always installing the latest release. Existing environments with an out-of-range version are reinstalled on the next environment setup.

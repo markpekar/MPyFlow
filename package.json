@@ -2,7 +2,7 @@
   "name": "mpyflow",
   "displayName": "MPyFlow",
   "description": "Fast, native-addon-free MicroPython extension for VS Code (ESP32, RP2040/Pico, STM32, ESP8266) powered by a persistent mpremote sidecar.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "markpekar",
   "license": "MIT",
   "icon": "media/icon.jpg",

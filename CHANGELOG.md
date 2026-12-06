@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4
+
+- Fixed `mip/install` on real MicroPython hardware: implemented `_MipOutputStream`, removed duplicate shadowed `mip_install` definitions in `MockTransport` and `RealSerialSession`, forwarded `target`/`index`/`mpy` and live `mip/output` lines, and added recursive parent directory creation (`_ensure_dir`).
+- Hardened `python/bridge.py`: fixed `is_serial_disconnect_error()` false positives on board filesystem errors (`PermissionError`/`OSError` from `mpremote._convert_filesystem_error`), switched `exec_code` and `_repl_loop` to incremental UTF-8 decoding for multi-byte characters, made `info()` JSON parsing resilient to stray UART output, and fixed duplicate `input()` prompts in `MockTransport`.
+- Made `IntelliSenseConfigurator` JSONC-safe (preserves comments and trailing commas, and skips unparseable `.vscode/settings.json` files without wiping them), persisted auto-detected stubs across VS Code restarts (`lastAutoStubsPackage`), verified `.venv` markers on startup, and cleaned existing `.venv` directories on forced reinstall.
+- Improved reliability and UX across controllers and commands: dynamic `ReplTerminal` tab title (`onDidChangeName`), double-click guard on script execution (`startingRun`), 3-attempt auto-reconnect with `getDeviceInfo()` verification, `BoardCacheManager` reload recovery / cache invalidation / file↔directory conflict prevention, preserved error types in `DeviceFileSystemProvider.readFile()`, `?` glob and default ignore alignment (`dist`, `.pytest_cache`, `.mypy_cache`) in `ProjectSync`, multi-root support for sync and Drag & Drop (plus overwrite confirmation on local moves), path-preserving `uploadActiveFile`, stop-before-switch confirmation in `connectDevice`, and clean `hardReset`/`interrupt` handling.
+- Modularized `src/extension.ts` into focused controllers (`ExtensionLogger`, `BoardCacheManager`, `ExecutionController`, `ConnectionController`, `EnvController`) and `src/commands/*`, and removed the unused `examples/` directory.
+
 ## 0.1.3
 
 - Fixed Windows `ClearCommError failed (PermissionError(13, ..., 5))` serial port crashes and race conditions across all MicroPython boards (USB-CDC and USB-UART):

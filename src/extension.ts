@@ -581,6 +581,50 @@ export function activate(context: vscode.ExtensionContext): void {
     return replPty;
   };
 
+  const isSerialPortDisconnectError = (msg: string): boolean => {
+    return (
+      /ClearCommError|WriteFile failed|GetOverlappedResult failed|PermissionError\(13|Access is denied|Отказано в доступе|Device disconnected|Serial port .* is closed|The device does not recognize the command/i.test(
+        msg
+      )
+    );
+  };
+
+  const reportRunFailure = (msg: string, port: string | null, term?: ReplTerminal) => {
+    if (isSerialPortDisconnectError(msg)) {
+      const target = port ?? "device";
+      const summary =
+        `Connection to ${target} was lost while running the script. ` +
+        `The board may have reset/browned out, been unplugged, or another app accessed the port.`;
+      term?.writeError(`\n${summary}\n(${msg})\n`);
+      safeLog(`[ext] Serial disconnect during run on ${target}: ${msg}`);
+      void vscode.window
+        .showErrorMessage(summary, "Reconnect", "Driver Help")
+        .then(async (choice) => {
+          if (choice === "Reconnect") {
+            if (port && bridge && !bridge.currentPort) {
+              const baudrate = vscode.workspace
+                .getConfiguration("espMpremote")
+                .get<number>("baudrate", 115200);
+              try {
+                await bridge.connect(port, baudrate);
+                explorerProvider.refreshViewOnly();
+                vscode.window.setStatusBarMessage(`$(plug) Reconnected to ${port}`, 3000);
+                return;
+              } catch {
+                // Fall back to device picker if direct reconnect fails
+              }
+            }
+            await vscode.commands.executeCommand("espMpremote.connectDevice");
+          } else if (choice === "Driver Help") {
+            await vscode.commands.executeCommand("espMpremote.showDriverHelp");
+          }
+        });
+      return;
+    }
+    term?.writeError(`\nRun failed: ${msg}\n`);
+    vscode.window.showErrorMessage(`Run failed: ${msg}`);
+  };
+
   const stopRunningTaskIfAny = async (): Promise<void> => {
     if (!bridge?.currentPort) {
       return;
@@ -601,13 +645,6 @@ export function activate(context: vscode.ExtensionContext): void {
         activeExecPromise = null;
         setScriptRunning(false);
       }
-    } else {
-      // Ensure any unmanaged board loop (e.g. main.py / boot.py) is interrupted cleanly
-      try {
-        await bridge.interrupt();
-      } catch {
-        // ignore
-      }
     }
   };
 
@@ -626,9 +663,10 @@ export function activate(context: vscode.ExtensionContext): void {
       await stopRunningTaskIfAny();
     }
 
+    const runPort = bridge.currentPort;
     const term = ensureReplTerminal(false);
-    term.writeBanner(`--- Running ${label} on ${bridge.currentPort} ---`);
-    safeLog(`--- Running ${label} on ${bridge.currentPort} ---`);
+    term.writeBanner(`--- Running ${label} on ${runPort} ---`);
+    safeLog(`--- Running ${label} on ${runPort} ---`);
     setScriptRunning(true, fileKey);
     let streamedAny = false;
     const onExecOutput = (chunk: string) => {
@@ -682,8 +720,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        term.writeError(`\nRun failed: ${msg}\n`);
-        vscode.window.showErrorMessage(`Run failed: ${msg}`);
+        reportRunFailure(msg, runPort, term);
       } finally {
         bridge?.off("execOutput", onExecOutput);
         if (activeExecPromise === runPromise) {
@@ -1166,6 +1203,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!bridge?.currentPort || !item) {
           return;
         }
+        const runPort = bridge.currentPort;
         try {
           // Stop any running script FIRST so reading a board file never blocks on port_lock
           await stopRunningTaskIfAny();
@@ -1186,7 +1224,7 @@ export function activate(context: vscode.ExtensionContext): void {
           await runCodeOnDevice(label, code, fileKey, true);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          vscode.window.showErrorMessage(`Run failed: ${msg}`);
+          reportRunFailure(msg, runPort);
         }
       }
     ),

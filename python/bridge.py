@@ -58,6 +58,29 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
+def is_serial_disconnect_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates the underlying serial/COM port dropped."""
+    if isinstance(exc, (SerialException, PermissionError)):
+        return True
+    if isinstance(exc, OSError):
+        winerror = getattr(exc, "winerror", None)
+        # 5=ACCESS_DENIED, 22=BAD_COMMAND, 31=GEN_FAILURE, 433=NO_SUCH_DEVICE, 1167=DEVICE_NOT_CONNECTED
+        if winerror in (5, 22, 31, 433, 1167):
+            return True
+        if getattr(exc, "errno", None) in (5, 6, 13, 19, 22):
+            return True
+    msg = str(exc)
+    return any(
+        token in msg
+        for token in (
+            "ClearCommError",
+            "WriteFile failed",
+            "GetOverlappedResult failed",
+            "Device disconnected",
+        )
+    )
+
+
 def send_json(payload: Dict[str, Any]) -> None:
     line = json.dumps(payload, ensure_ascii=False)
     with write_lock:
@@ -435,6 +458,8 @@ class RealSerialSession:
             )
         self.port = port
         self.baudrate = baudrate
+        self._closed = False
+        self._write_lock = threading.Lock()
         self.transport = SerialTransport(port, baudrate=baudrate, wait=0)
         # Use a balanced serial read timeout (2.0s) so mpremote's serial.read(2) handshakes
         # (raw-paste 'R\x01', window size, 'OK') never truncate prematurely on
@@ -442,6 +467,22 @@ class RealSerialSession:
         # (read_repl_chunk checks ser.in_waiting first so it never blocks.)
         if hasattr(self.transport, "serial") and self.transport.serial is not None:
             self.transport.serial.timeout = 2.0
+
+    def _safe_write(self, data: bytes, flush: bool = False) -> None:
+        with self._write_lock:
+            if self._closed:
+                return
+            ser = getattr(self.transport, "serial", None)
+            if ser is None or not ser.is_open:
+                raise SerialException(f"Serial port {self.port} is closed")
+            ser.write(data)
+            if flush:
+                try:
+                    ser.flush()
+                except Exception:
+                    # On Windows USB-CDC (ESP32-S2/S3/C3), FlushFileBuffers can fail
+                    # transiently while another thread reads; write() already queued bytes.
+                    pass
 
     def _drain_input(self, max_bytes: int = 65536, max_seconds: float = 0.2) -> None:
         ser = getattr(self.transport, "serial", None)
@@ -472,12 +513,10 @@ class RealSerialSession:
                 if ser is not None and ser.is_open:
                     # On later retries, send Ctrl-B first in case the board is stuck in raw REPL
                     if attempt >= 2:
-                        ser.write(b"\r\x02")
-                        ser.flush()
+                        self._safe_write(b"\r\x02", flush=True)
                         time.sleep(0.05)
                     # Interrupt any running script (main.py) or paste mode before Ctrl-A
-                    ser.write(b"\r\x03\x03")
-                    ser.flush()
+                    self._safe_write(b"\r\x03\x03", flush=True)
                     time.sleep(0.05 if attempt == 0 else 0.15)
                     self._drain_input()
 
@@ -487,6 +526,9 @@ class RealSerialSession:
                 )
                 return
             except Exception as exc:
+                if is_serial_disconnect_error(exc):
+                    log(f"enter_raw_repl aborted due to serial disconnect: {exc}")
+                    raise
                 last_err = exc
                 log(
                     f"enter_raw_repl attempt {attempt + 1}/{max_attempts} failed: {exc}"
@@ -501,25 +543,27 @@ class RealSerialSession:
     def _in_raw_repl(self, fn: Callable[[], Any]) -> Any:
         self._enter_raw_repl_robust()
         failed = False
+        disconnected = False
         try:
             return fn()
-        except Exception:
+        except Exception as exc:
             failed = True
+            disconnected = is_serial_disconnect_error(exc)
             raise
         finally:
-            ser = getattr(self.transport, "serial", None)
-            if failed and ser is not None and ser.is_open:
+            if not disconnected and not self._closed:
+                ser = getattr(self.transport, "serial", None)
+                if failed and ser is not None and ser.is_open:
+                    try:
+                        # Unstick raw-paste mode (Ctrl-D) and interrupt any partial command (Ctrl-C)
+                        self._safe_write(b"\x04\r\x03\x03")
+                        time.sleep(0.05)
+                    except Exception:
+                        pass
                 try:
-                    # Unstick raw-paste mode (Ctrl-D) and interrupt any partial command (Ctrl-C)
-                    ser.write(b"\x04\r\x03\x03")
-                    ser.flush()
-                    time.sleep(0.05)
+                    self.transport.exit_raw_repl()
                 except Exception:
                     pass
-            try:
-                self.transport.exit_raw_repl()
-            except Exception:
-                pass
 
     def listdir(self, path: str) -> List[Dict[str, Any]]:
         norm = "/" if not path else ("/" + path.lstrip("/"))
@@ -652,8 +696,7 @@ class RealSerialSession:
         return self._in_raw_repl(_do)
 
     def soft_reset(self) -> None:
-        self.transport.serial.write(b"\x03\x04")
-        self.transport.serial.flush()
+        self._safe_write(b"\x03\x04", flush=True)
 
     def hard_reset(self) -> None:
         self._enter_raw_repl_robust()
@@ -667,19 +710,18 @@ class RealSerialSession:
                 pass
 
     def interrupt(self) -> None:
-        self.transport.serial.write(b"\x03\x03")
-        self.transport.serial.flush()
+        self._safe_write(b"\x03\x03", flush=False)
 
     def write_repl(self, data: str) -> None:
-        self.transport.serial.write(data.encode("utf-8"))
-        self.transport.serial.flush()
+        self._safe_write(data.encode("utf-8"), flush=False)
 
     def write_stdin(self, data: str) -> None:
-        self.transport.serial.write(data.encode("utf-8"))
-        self.transport.serial.flush()
+        self._safe_write(data.encode("utf-8"), flush=False)
 
     def read_repl_chunk(self) -> bytes:
-        ser = self.transport.serial
+        if self._closed:
+            return b""
+        ser = getattr(self.transport, "serial", None)
         if not ser or not ser.is_open:
             return b""
         n = ser.in_waiting
@@ -758,7 +800,14 @@ class RealSerialSession:
         return self._in_raw_repl(_do)
 
     def close(self) -> None:
-        self.transport.close()
+        with self._write_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self.transport.close()
+        except Exception:
+            pass
 
 
 class BridgeState:
@@ -768,6 +817,7 @@ class BridgeState:
         self.repl_running = False
         self.exec_active = False
         self.repl_thread: Optional[threading.Thread] = None
+        self._disconnect_lock = threading.Lock()
 
     def set_state(self, state: str) -> None:
         send_notification("device/state", {"state": state, "port": self.port})
@@ -781,9 +831,36 @@ class BridgeState:
 
     def stop_repl_reader(self) -> None:
         self.repl_running = False
-        if self.repl_thread and self.repl_thread.is_alive():
-            self.repl_thread.join(timeout=0.5)
-        self.repl_thread = None
+        t = self.repl_thread
+        if t and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=0.5)
+        if threading.current_thread() is not t:
+            self.repl_thread = None
+
+    def handle_unexpected_disconnect(self, reason: str) -> None:
+        with self._disconnect_lock:
+            sess = self.session
+            dropped_port = self.port
+            if sess is None and dropped_port is None:
+                return
+            log(f"Unexpected disconnect on {dropped_port}: {reason}")
+            self.repl_running = False
+            self.session = None
+            self.port = None
+            t = self.repl_thread
+            if t and t.is_alive() and threading.current_thread() is not t:
+                t.join(timeout=0.5)
+            if threading.current_thread() is not t:
+                self.repl_thread = None
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            send_notification(
+                "device/state",
+                {"state": "offline", "port": dropped_port, "unexpected": True},
+            )
 
     def _repl_loop(self) -> None:
         while self.repl_running:
@@ -791,16 +868,13 @@ class BridgeState:
             try:
                 if port_lock.acquire(timeout=0.02):
                     try:
-                        if isinstance(self.session, RealSerialSession):
-                            chunk = self.session.read_repl_chunk()
+                        sess = self.session
+                        if isinstance(sess, RealSerialSession):
+                            chunk = sess.read_repl_chunk()
                     finally:
                         port_lock.release()
             except Exception as exc:
-                log(f"REPL reader error: {exc}")
-                self.repl_running = False
-                dropped_port = self.port
-                self.port = None
-                send_notification("device/state", {"state": "offline", "port": dropped_port, "unexpected": True})
+                self.handle_unexpected_disconnect(f"REPL reader error: {exc}")
                 return
 
             if chunk:
@@ -971,19 +1045,8 @@ def dispatch_request(req: Dict[str, Any]) -> None:
 
     except Exception as exc:
         log(f"Error handling {method}: {exc}")
-        if isinstance(exc, SerialException) and isinstance(state.session, RealSerialSession):
-            dropped_port = state.port
-            state.stop_repl_reader()
-            try:
-                state.session.close()
-            except Exception:
-                pass
-            state.session = None
-            state.port = None
-            send_notification(
-                "device/state",
-                {"state": "offline", "port": dropped_port, "unexpected": True},
-            )
+        if is_serial_disconnect_error(exc) and isinstance(state.session, RealSerialSession):
+            state.handle_unexpected_disconnect(f"{method} failed: {exc}")
         if req_id is not None:
             send_error(req_id, -32000, str(exc))
 
@@ -1018,28 +1081,43 @@ def main() -> None:
 
         # Out-of-band fast paths (do not wait behind queued exec/fs commands)
         if method == "repl/write":
-            if state.session is not None:
+            sess = state.session
+            if sess is not None:
                 try:
                     data = str(params.get("data", ""))
                     if state.exec_active:
                         # Feed interactive input() or Ctrl+C directly to the running script
-                        state.session.write_stdin(data)
+                        sess.write_stdin(data)
                     elif port_lock.acquire(timeout=0.05):
                         try:
-                            state.session.write_repl(data)
+                            if state.session is sess:
+                                sess.write_repl(data)
                         finally:
                             port_lock.release()
                 except Exception as exc:
                     log(f"repl/write error: {exc}")
+                    if is_serial_disconnect_error(exc) and isinstance(sess, RealSerialSession):
+                        state.handle_unexpected_disconnect(f"repl/write failed: {exc}")
             continue
 
         if method == "device/interrupt":
+            sess = state.session
             try:
-                if state.session is not None:
-                    state.session.interrupt()
+                if sess is not None:
+                    if state.exec_active:
+                        # Worker thread holds port_lock during exec_code; write Ctrl+C directly
+                        sess.interrupt()
+                    elif port_lock.acquire(timeout=0.15):
+                        try:
+                            if state.session is sess:
+                                sess.interrupt()
+                        finally:
+                            port_lock.release()
                 if req_id is not None:
                     send_result(req_id, {"ok": True})
             except Exception as exc:
+                if is_serial_disconnect_error(exc) and isinstance(sess, RealSerialSession):
+                    state.handle_unexpected_disconnect(f"device/interrupt failed: {exc}")
                 if req_id is not None:
                     send_error(req_id, -32000, str(exc))
             continue

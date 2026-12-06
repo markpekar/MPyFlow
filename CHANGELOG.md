@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3
+
+- Fixed Windows `ClearCommError failed (PermissionError(13, ..., 5))` serial port crashes and race conditions across all MicroPython boards (USB-CDC and USB-UART):
+  - Synchronized out-of-band `device/interrupt` writes with `port_lock` when no script is running, and removed the redundant pre-run `bridge.interrupt()` call in `stopRunningTaskIfAny()`.
+  - Added serialized `_safe_write()` with resilient `flush()` handling in `RealSerialSession` to prevent Windows `FlushFileBuffers` / `ClearCommError` collisions.
+  - Added centralized `handle_unexpected_disconnect()` in `BridgeState` so unexpected serial disconnects in `_repl_loop`, RPC dispatch, `repl/write`, or `device/interrupt` always close and clear the stale session handle cleanly.
+  - Aborted raw REPL retry loops immediately on serial disconnect errors (`is_serial_disconnect_error()`) instead of retrying on a dead COM handle.
+- Improved run failure UX in VS Code: serial disconnect errors now display a clear connection-lost message with **Reconnect** and **Driver Help** actions instead of a raw Win32 error string.
+
 ## 0.1.2
 
 - Fixed `fs/read` RPC timeouts and hardened raw REPL entry (`_enter_raw_repl_robust`, 512-byte read chunks, 2s serial read timeout, 30s `fs/read` & `fs/write` RPC timeouts, and 5s stderr EOF timeout).

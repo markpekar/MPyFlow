@@ -12,7 +12,11 @@ export class ReplTerminal implements vscode.Pseudoterminal {
   private readonly closeEmitter = new vscode.EventEmitter<number | void>();
   public readonly onDidClose: vscode.Event<number | void> = this.closeEmitter.event;
 
+  private readonly nameEmitter = new vscode.EventEmitter<string>();
+  public readonly onDidChangeName: vscode.Event<string> = this.nameEmitter.event;
+
   private readonly onReplDataBound: (chunk: string) => void;
+  private readonly onDeviceStateBound: () => void;
   private isOpen = false;
   private pendingWrites: string[] = [];
 
@@ -20,11 +24,15 @@ export class ReplTerminal implements vscode.Pseudoterminal {
     this.onReplDataBound = (chunk: string) => {
       this.writeEmitter.fire(chunk);
     };
+    this.onDeviceStateBound = () => {
+      this.nameEmitter.fire(`MPyFlow Terminal (${this.bridge.currentPort ?? "offline"})`);
+    };
   }
 
   public open(): void {
     this.isOpen = true;
     this.bridge.on("replData", this.onReplDataBound);
+    this.bridge.on("deviceState", this.onDeviceStateBound);
     const port = this.bridge.currentPort;
     if (port) {
       this.writeEmitter.fire(
@@ -45,6 +53,7 @@ export class ReplTerminal implements vscode.Pseudoterminal {
   public close(): void {
     this.isOpen = false;
     this.bridge.off("replData", this.onReplDataBound);
+    this.bridge.off("deviceState", this.onDeviceStateBound);
   }
 
   public handleInput(data: string): void {

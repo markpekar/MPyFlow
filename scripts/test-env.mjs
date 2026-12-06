@@ -100,6 +100,45 @@ async function main() {
     assert.deepEqual(saved["python.analysis.extraPaths"], [switched.stubsDir, "./my_custom_lib"]);
     assert.deepEqual(saved["python.analysis.typeshedPaths"], [switched.stubsDir]);
     console.log("[OK] Switched .vscode/settings.json cleanly (preserved user extraPaths):", saved);
+
+    // 4. Verify JSONC (// comments, /* block comments */, // inside URL string, trailing commas)
+    const jsoncSettings = [
+      "{",
+      "  // line comment",
+      "  /* block comment */",
+      '  "editor.tabSize": 2,',
+      '  "custom.url": "https://example.com/a//b",',
+      '  "python.analysis.extraPaths": [',
+      '    "./keep_me", // inline comment',
+      "  ],",
+      "}",
+    ].join("\n");
+    fs.writeFileSync(switched.settingsPath, jsoncSettings, "utf-8");
+    const jsoncRes = configureWorkspaceMicroPythonIntelliSense(
+      tmpWorkspace,
+      env.pythonPath,
+      boardStubs.stubsDir,
+      env.typingsRootDir
+    );
+    assert.ok(!jsoncRes.skipped, `Expected JSONC settings.json to parse cleanly, got: ${jsoncRes.warning}`);
+    const savedJsonc = JSON.parse(fs.readFileSync(switched.settingsPath, "utf-8"));
+    assert.equal(savedJsonc["editor.tabSize"], 2);
+    assert.equal(savedJsonc["custom.url"], "https://example.com/a//b");
+    assert.deepEqual(savedJsonc["python.analysis.extraPaths"], [jsoncRes.stubsDir, "./keep_me"]);
+    console.log("[OK] Preserved user settings in JSONC .vscode/settings.json.");
+
+    // 5. Verify unparseable settings.json is skipped and never wiped
+    const corruptRaw = '{ "editor.tabSize": 4, BROKEN_JSON ';
+    fs.writeFileSync(switched.settingsPath, corruptRaw, "utf-8");
+    const corruptRes = configureWorkspaceMicroPythonIntelliSense(
+      tmpWorkspace,
+      env.pythonPath,
+      boardStubs.stubsDir,
+      env.typingsRootDir
+    );
+    assert.equal(corruptRes.skipped, true);
+    assert.equal(fs.readFileSync(switched.settingsPath, "utf-8"), corruptRaw);
+    console.log("[OK] Unparseable .vscode/settings.json skipped safely without data loss.");
   } finally {
     fs.rmSync(tmpWorkspace, { recursive: true, force: true });
   }

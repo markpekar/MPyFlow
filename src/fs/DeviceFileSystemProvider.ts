@@ -78,8 +78,12 @@ export class DeviceFileSystemProvider implements vscode.FileSystemProvider {
     try {
       const buf = await this.bridge.readFile(uri.path);
       return new Uint8Array(buf);
-    } catch {
-      throw vscode.FileSystemError.FileNotFound(uri);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/FileNotFound|ENOENT|No such file|not found/i.test(msg)) {
+        throw vscode.FileSystemError.FileNotFound(uri);
+      }
+      throw vscode.FileSystemError.Unavailable(msg);
     }
   }
 

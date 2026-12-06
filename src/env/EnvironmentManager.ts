@@ -169,27 +169,14 @@ export function getVenvPythonPath(venvDir: string): string {
 
 /**
  * Fast, synchronous check for an already-installed managed Python venv on disk.
- * Never spawns processes or downloads anything — safe for instant startup device checks.
+ * Verifies the environment marker so half-created venvs are never treated as ready.
  */
 export function getExistingManagedEnvironment(
   venvDir: string,
   typingsRootDir: string,
   stubsPackage: string
 ): ManagedEnvironment | null {
-  const pythonPath = getVenvPythonPath(venvDir);
-  if (!fs.existsSync(pythonPath)) {
-    return null;
-  }
-  const resolvedPkg = stubsPackage === "auto" ? UNIVERSAL_STUBS_PACKAGE : stubsPackage;
-  const stubsDir = path.join(typingsRootDir, resolvedPkg);
-  return {
-    venvDir,
-    pythonPath,
-    typingsRootDir,
-    stubsDir,
-    stubsPackage: resolvedPkg,
-    createdNow: false,
-  };
+  return detectExistingManagedEnvironment(venvDir, typingsRootDir, stubsPackage);
 }
 
 function runProcess(
@@ -546,6 +533,10 @@ export async function ensureManagedEnvironment(
   if (!venvReady) {
     const storageRoot = path.dirname(options.venvDir);
     fs.mkdirSync(storageRoot, { recursive: true });
+    if (options.force && fs.existsSync(options.venvDir)) {
+      log(`[env] Removing existing venv at ${options.venvDir} before clean reinstall...`);
+      fs.rmSync(options.venvDir, { recursive: true, force: true });
+    }
     if (options.force || !fs.existsSync(pythonPath)) {
       const basePy = await findBasePython(options.basePython);
       if (basePy) {

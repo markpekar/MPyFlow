@@ -207,7 +207,8 @@ export class ExplorerTreeProvider
   constructor(
     private readonly bridge: MpremoteBridge,
     private readonly isBoardFileCached?: (remotePath: string) => boolean,
-    private readonly confirmStopRunningScript?: (actionDescription: string) => Promise<boolean>
+    private readonly confirmStopRunningScript?: (actionDescription: string) => Promise<boolean>,
+    private readonly onBoardPathWritten?: (remotePath: string) => void
   ) {
     this.bridge.on("deviceState", () => {
       const currentPort = this.bridge.currentPort;
@@ -633,6 +634,17 @@ export class ExplorerTreeProvider
           }
           fs.mkdirSync(targetLocalDir, { recursive: true });
           if (isInternalMove) {
+            if (fs.existsSync(normDest)) {
+              const choice = await vscode.window.showWarningMessage(
+                `Overwrite '${baseName}' in '${path.basename(targetLocalDir)}'?`,
+                { modal: true },
+                "Overwrite"
+              );
+              if (choice !== "Overwrite") {
+                continue;
+              }
+              fs.rmSync(normDest, { recursive: true, force: true });
+            }
             fs.renameSync(normSrc, normDest);
           } else {
             fs.cpSync(normSrc, normDest, { recursive: true });
@@ -739,6 +751,28 @@ export class ExplorerTreeProvider
     return [];
   }
 
+  private findContainingWorkspaceRoot(localPath: string): string | undefined {
+    if (typeof vscode.workspace.getWorkspaceFolder === "function") {
+      const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(localPath));
+      if (folder) {
+        return folder.uri.fsPath;
+      }
+    }
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const resolvedLocal = path.resolve(localPath);
+    for (const folder of folders) {
+      const resolvedRoot = path.resolve(folder.uri.fsPath);
+      const rel =
+        process.platform === "win32"
+          ? path.relative(resolvedRoot.toLowerCase(), resolvedLocal.toLowerCase())
+          : path.relative(resolvedRoot, resolvedLocal);
+      if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+        return folder.uri.fsPath;
+      }
+    }
+    return undefined;
+  }
+
   private async copyLocalPathToBoard(
     localPath: string,
     remoteParentDir: string,
@@ -746,14 +780,25 @@ export class ExplorerTreeProvider
     ignorePatterns?: string[],
     workspaceRoot?: string
   ): Promise<number> {
-    const wsRoot = workspaceRoot ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const wsRoot = workspaceRoot ?? this.findContainingWorkspaceRoot(localPath);
     const patterns = ignorePatterns ?? (wsRoot ? loadIgnorePatterns(wsRoot) : []);
     const stat = fs.statSync(localPath);
     const baseName = path.basename(localPath);
-    const relForIgnore =
-      wsRoot && localPath.startsWith(wsRoot)
-        ? path.relative(wsRoot, localPath).split(path.sep).join("/")
-        : baseName;
+    let relForIgnore = baseName;
+    if (wsRoot) {
+      const resolvedRoot = path.resolve(wsRoot);
+      const resolvedLocal = path.resolve(localPath);
+      const relCheck =
+        process.platform === "win32"
+          ? path.relative(resolvedRoot.toLowerCase(), resolvedLocal.toLowerCase())
+          : path.relative(resolvedRoot, resolvedLocal);
+      if (relCheck && !relCheck.startsWith("..") && !path.isAbsolute(relCheck)) {
+        relForIgnore = path
+          .relative(resolvedRoot, resolvedLocal)
+          .split(path.sep)
+          .join("/");
+      }
+    }
 
     if (patterns.length > 0 && shouldIgnorePath(relForIgnore, patterns)) {
       return 0;
@@ -785,6 +830,7 @@ export class ExplorerTreeProvider
     onProgress(remotePath);
     const content = fs.readFileSync(localPath);
     await this.bridge.writeFile(remotePath, content);
+    this.onBoardPathWritten?.(remotePath);
     return 1;
   }
 

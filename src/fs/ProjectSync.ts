@@ -17,6 +17,9 @@ const DEFAULT_IGNORE_PATTERNS = [
   "venv",
   "node_modules",
   "__pycache__",
+  "dist",
+  ".pytest_cache",
+  ".mypy_cache",
   ".gitignore",
   ".mpyignore",
   "*.pyc",
@@ -70,7 +73,7 @@ export function shouldIgnorePath(relPosixPath: string, patterns: string[]): bool
       continue;
     }
 
-    if (pattern.includes("*")) {
+    if (pattern.includes("*") || pattern.includes("?")) {
       const re = globToRegExp(pattern);
       if (re.test(normalized) || re.test(baseName) || segments.some((seg) => re.test(seg))) {
         return true;

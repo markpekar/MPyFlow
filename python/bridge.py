@@ -9,6 +9,7 @@ and a built-in virtual device (mock://esp32-mvp) for hardware-free testing.
 """
 
 import base64
+import codecs
 import hashlib
 import io
 import json
@@ -60,14 +61,12 @@ def log(msg: str) -> None:
 
 def is_serial_disconnect_error(exc: BaseException) -> bool:
     """Return True when an exception indicates the underlying serial/COM port dropped."""
-    if isinstance(exc, (SerialException, PermissionError)):
+    if isinstance(exc, SerialException):
         return True
     if isinstance(exc, OSError):
         winerror = getattr(exc, "winerror", None)
         # 5=ACCESS_DENIED, 22=BAD_COMMAND, 31=GEN_FAILURE, 433=NO_SUCH_DEVICE, 1167=DEVICE_NOT_CONNECTED
         if winerror in (5, 22, 31, 433, 1167):
-            return True
-        if getattr(exc, "errno", None) in (5, 6, 13, 19, 22):
             return True
     msg = str(exc)
     return any(
@@ -101,6 +100,32 @@ def send_error(req_id: Any, code: int, message: str, data: Any = None) -> None:
 
 def send_notification(method: str, params: Dict[str, Any]) -> None:
     send_json({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+class _MipOutputStream(io.TextIOBase):
+    """Line-buffered stdout adapter that forwards mpremote.mip progress lines."""
+
+    def __init__(self, on_output: Optional[Callable[[str], None]] = None) -> None:
+        super().__init__()
+        self._on_output = on_output
+        self._buf = ""
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        self._buf += s
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            cleaned = line.rstrip("\r")
+            if cleaned and self._on_output:
+                self._on_output(cleaned)
+        return len(s)
+
+    def flush(self) -> None:
+        cleaned = self._buf.rstrip("\r")
+        self._buf = ""
+        if cleaned.strip() and self._on_output:
+            self._on_output(cleaned)
 
 
 class MockTransport:
@@ -235,16 +260,6 @@ class MockTransport:
             return
         raise FileNotFoundError(f"Path not found: {src}")
 
-    def mip_install(self, package: str, target: str = "/lib") -> Dict[str, Any]:
-        target_dir = self._norm(target)
-        self.mkdir(target_dir)
-        pkg_name = package.split("@")[0].split("/")[-1].replace("-", "_")
-        if not pkg_name.endswith(".py"):
-            pkg_name += ".py"
-        dest = posixpath.join(target_dir, pkg_name)
-        self.write_file(dest, f"# Mock mip package: {package}\n".encode("utf-8"))
-        return {"ok": True, "package": package, "target": target_dir}
-
     def mkdir(self, path: str) -> None:
         p = self._norm(path)
         parts = [seg for seg in p.split("/") if seg]
@@ -289,6 +304,16 @@ class MockTransport:
 
         out_buf = io.StringIO()
         err_buf = io.StringIO()
+        streamed_pos = 0
+
+        def _flush_out() -> None:
+            nonlocal streamed_pos
+            full = out_buf.getvalue()
+            if len(full) > streamed_pos:
+                delta = full[streamed_pos:]
+                streamed_pos = len(full)
+                if on_output and delta:
+                    on_output(delta)
 
         def _interruptible_sleep(seconds: float) -> None:
             if self._interrupt_event.wait(max(0.0, float(seconds))):
@@ -297,8 +322,7 @@ class MockTransport:
         def _mock_input(prompt: str = "") -> str:
             if prompt:
                 out_buf.write(prompt)
-                if on_output:
-                    on_output(prompt)
+                _flush_out()
             while True:
                 if self._interrupt_event.is_set():
                     raise KeyboardInterrupt()
@@ -308,8 +332,8 @@ class MockTransport:
                     continue
                 if val == "\x03" or self._interrupt_event.is_set():
                     raise KeyboardInterrupt()
-                if on_output:
-                    on_output(val + "\n")
+                out_buf.write(val + "\n")
+                _flush_out()
                 return val
 
         # Patch sleep & input helpers in mock globals so infinite loops & input() work in tests
@@ -327,10 +351,8 @@ class MockTransport:
         finally:
             time.sleep = orig_sleep  # type: ignore
 
-        out_str = out_buf.getvalue()
-        if on_output and out_str:
-            on_output(out_str)
-        return out_str, err_buf.getvalue()
+        _flush_out()
+        return out_buf.getvalue(), err_buf.getvalue()
 
     def write_repl(self, data: str) -> None:
         for ch in data:
@@ -594,9 +616,31 @@ class RealSerialSession:
         norm = "/" + path.lstrip("/")
         return self._in_raw_repl(lambda: self.transport.fs_readfile(norm, chunk_size=512))
 
+    def _ensure_dir(self, dir_path: str) -> None:
+        norm = "/" + dir_path.lstrip("/")
+        if norm != "/" and norm.endswith("/"):
+            norm = norm.rstrip("/")
+        if not norm or norm == "/":
+            return
+        cur = ""
+        for seg in [s for s in norm.split("/") if s]:
+            cur += "/" + seg
+            try:
+                self.transport.fs_mkdir(cur)
+            except Exception as exc:
+                if is_serial_disconnect_error(exc):
+                    raise
+
     def write_file(self, path: str, data: bytes) -> None:
         norm = "/" + path.lstrip("/")
-        self._in_raw_repl(lambda: self.transport.fs_writefile(norm, data))
+        parent = posixpath.dirname(norm)
+
+        def _do() -> None:
+            if parent and parent != "/":
+                self._ensure_dir(parent)
+            self.transport.fs_writefile(norm, data)
+
+        self._in_raw_repl(_do)
 
     def rm_file(self, path: str) -> None:
         norm = "/" + path.lstrip("/")
@@ -634,49 +678,27 @@ class RealSerialSession:
 
         return self._in_raw_repl(_do)
 
-    def mip_install(self, package: str, target: str = "/lib") -> Dict[str, Any]:
-        if mpremote_mip is None:
-            raise RuntimeError("mpremote.mip module is not available in this Python environment.")
-        pkg = package.strip()
-        version = None
-        if "@" in pkg:
-            pkg, version = pkg.split("@", 1)
-        target_dir = "/" + target.lstrip("/")
-
-        def _do() -> Dict[str, Any]:
-            try:
-                self.transport.fs_mkdir(target_dir)
-            except Exception:
-                pass
-            mpremote_mip._install_package(
-                self.transport,
-                pkg,
-                mpremote_mip._PACKAGE_INDEX.rstrip("/"),
-                target_dir,
-                version,
-                True,
-            )
-            return {"ok": True, "package": package, "target": target_dir}
-
-        return self._in_raw_repl(_do)
-
     def mkdir(self, path: str) -> None:
         norm = "/" + path.lstrip("/")
-        self._in_raw_repl(lambda: self.transport.fs_mkdir(norm))
+        self._in_raw_repl(lambda: self._ensure_dir(norm))
 
     def exec_code(
         self, code: str, on_output: Optional[Callable[[str], None]] = None
     ) -> Tuple[str, str]:
         def _do() -> Tuple[str, str]:
-            collected = bytearray()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            collected_chunks: List[str] = []
 
             def _consumer(chunk: bytes) -> None:
                 clean = chunk.replace(b"\x04", b"")
                 if not clean:
                     return
-                collected.extend(clean)
+                text = decoder.decode(clean, final=False)
+                if not text:
+                    return
+                collected_chunks.append(text)
                 if on_output:
-                    on_output(clean.decode("utf-8", errors="replace"))
+                    on_output(text)
 
             self.transport.exec_raw_no_follow(code)
             # Wait indefinitely for stdout (supports infinite loops), but bound stderr EOF to 5s
@@ -684,12 +706,17 @@ class RealSerialSession:
             data = self.transport.read_until(1, b"\x04", timeout=None, data_consumer=_consumer)
             if not data.endswith(b"\x04"):
                 raise RuntimeError("Device disconnected while waiting for script output")
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                collected_chunks.append(tail)
+                if on_output:
+                    on_output(tail)
             err_bytes = self.transport.read_until(1, b"\x04", timeout=5)
             if not err_bytes.endswith(b"\x04"):
                 raise RuntimeError("Timeout waiting for script error trailer from device")
             err_bytes = err_bytes[:-1]
             return (
-                collected.decode("utf-8", errors="replace"),
+                "".join(collected_chunks),
                 err_bytes.decode("utf-8", errors="replace"),
             )
 
@@ -734,7 +761,17 @@ class RealSerialSession:
             "import sys, json; "
             "print(json.dumps({'platform': sys.platform, 'version': sys.version}))"
         )
-        parsed = json.loads(out.strip()) if out.strip() else {}
+        parsed: Dict[str, Any] = {}
+        for line in reversed(out.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    candidate = json.loads(s)
+                    if isinstance(candidate, dict):
+                        parsed = candidate
+                        break
+                except Exception:
+                    continue
         return {
             "port": self.port,
             "platform": parsed.get("platform", "micropython"),
@@ -779,6 +816,8 @@ class RealSerialSession:
             resolved_target = "/" + resolved_target.lstrip("/")
             if resolved_target != "/" and resolved_target.endswith("/"):
                 resolved_target = resolved_target.rstrip("/")
+            if resolved_target != "/":
+                self._ensure_dir(resolved_target)
 
             stream = _MipOutputStream(on_output)
             with redirect_stdout(stream):
@@ -863,6 +902,7 @@ class BridgeState:
             )
 
     def _repl_loop(self) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while self.repl_running:
             chunk = b""
             try:
@@ -878,11 +918,15 @@ class BridgeState:
                 return
 
             if chunk:
-                send_notification(
-                    "repl/data", {"data": chunk.decode("utf-8", errors="replace")}
-                )
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    send_notification("repl/data", {"data": text})
             else:
                 time.sleep(0.01)
+
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            send_notification("repl/data", {"data": tail})
 
 
 state = BridgeState()
@@ -1023,10 +1067,30 @@ def dispatch_request(req: Dict[str, Any]) -> None:
                 result = {"exists": digest is not None, "sha256": digest}
             elif method == "mip/install":
                 package = str(params["package"])
-                target = str(params.get("target", "/lib"))
-                send_notification("mip/output", {"data": f"Installing {package} -> {target}...\n"})
-                result = sess.mip_install(package, target)
-                send_notification("mip/output", {"data": f"Done installing {package}.\n"})
+                raw_target = params.get("target")
+                target = str(raw_target) if raw_target is not None else None
+                raw_index = params.get("index")
+                index = str(raw_index) if raw_index is not None else None
+                mpy = bool(params.get("mpy", True))
+                start_msg = (
+                    f"Installing {package} -> {target}..."
+                    if target
+                    else f"Installing {package}..."
+                )
+                send_notification("mip/output", {"data": start_msg})
+                result = sess.mip_install(
+                    package,
+                    target=target,
+                    index=index,
+                    mpy=mpy,
+                    on_output=lambda line: send_notification("mip/output", {"data": line}),
+                )
+                send_notification(
+                    "mip/output",
+                    {
+                        "data": f"Done installing {result.get('package', package)} -> {result.get('target', target or '/lib')}."
+                    },
+                )
             elif method == "exec/run":
                 code = str(params["code"])
                 state.exec_active = True

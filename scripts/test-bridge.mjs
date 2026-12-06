@@ -10,9 +10,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const { MpremoteBridge } = require(path.join(rootDir, "dist", "bridge", "MpremoteBridge.js"));
-const { syncProjectToBoard, syncBoardToProject } = require(
-  path.join(rootDir, "dist", "fs", "ProjectSync.js")
-);
+const {
+  syncProjectToBoard,
+  syncBoardToProject,
+  shouldIgnorePath,
+  loadIgnorePatterns,
+} = require(path.join(rootDir, "dist", "fs", "ProjectSync.js"));
 
 async function main() {
   const bridgePath = path.join(rootDir, "python", "bridge.py");
@@ -96,6 +99,28 @@ async function main() {
     `Expected umqtt_simple.py in /lib, got: ${libEntries.map((e) => e.name).join(", ")}`
   );
 
+  // 8c. Custom target, index, and mpy flags pass through dispatch_request
+  mipLines.length = 0;
+  const mipCustomRes = await bridge.mipInstall("pkg_custom@1.0.0", {
+    target: "/custom_lib",
+    index: "https://example.invalid/mip",
+    mpy: false,
+  });
+  console.log("[8c] mip/install (custom options):", mipCustomRes, "output:", mipLines);
+  assert.equal(mipCustomRes.ok, true);
+  assert.equal(mipCustomRes.package, "pkg_custom@1.0.0");
+  assert.equal(mipCustomRes.target, "/custom_lib");
+  assert.ok(
+    mipLines.some((l) => l.includes("/custom_lib (mock)")),
+    `Expected mock mip output for /custom_lib, got: ${JSON.stringify(mipLines)}`
+  );
+  const customLibEntries = await bridge.listDir("/custom_lib");
+  assert.ok(
+    customLibEntries.some((e) => e.name === "pkg_custom.py"),
+    `Expected pkg_custom.py in /custom_lib, got: ${customLibEntries.map((e) => e.name).join(", ")}`
+  );
+  await bridge.removeFile("/custom_lib");
+
   // 9. Bidirectional incremental sync (Repository <-> On Board)
   const tmpProject = fs.mkdtempSync(path.join(os.tmpdir(), "esp-sync-test-"));
   try {
@@ -123,6 +148,19 @@ async function main() {
     // Ignored file must not exist on board
     const ignoredHash = await bridge.hashFile("/secret.tmp");
     assert.equal(ignoredHash.exists, false);
+
+    // Verify '?' glob matching and default ignores for build/cache dirs
+    assert.equal(shouldIgnorePath("test1.py", ["test?.py"]), true);
+    assert.equal(shouldIgnorePath("test12.py", ["test?.py"]), false);
+    const tmpEmpty = fs.mkdtempSync(path.join(os.tmpdir(), "esp-empty-ignore-"));
+    try {
+      const defaults = loadIgnorePatterns(tmpEmpty);
+      assert.equal(shouldIgnorePath("dist/out.js", defaults), true);
+      assert.equal(shouldIgnorePath(".pytest_cache/x", defaults), true);
+      assert.equal(shouldIgnorePath(".mypy_cache/y", defaults), true);
+    } finally {
+      fs.rmSync(tmpEmpty, { recursive: true, force: true });
+    }
 
     // Download board -> fresh local folder
     const tmpDownload = fs.mkdtempSync(path.join(os.tmpdir(), "esp-download-test-"));

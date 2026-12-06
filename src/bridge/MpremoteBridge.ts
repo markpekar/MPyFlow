@@ -373,9 +373,13 @@ export class MpremoteBridge extends EventEmitter {
 
   public dispose(): void {
     const proc = this.proc;
+    const wasConnected = this.connectedPort !== null || this.state !== "offline";
     this.proc = null;
     this.state = "offline";
     this.connectedPort = null;
+    if (wasConnected) {
+      this.emit("deviceState", { state: "offline", port: null } satisfies DeviceStateEvent);
+    }
     this.rejectAllPending(new Error("Bridge disposed"));
     if (proc) {
       try {

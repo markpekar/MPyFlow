@@ -5,6 +5,93 @@ export interface IntelliSenseConfigResult {
   settingsPath: string;
   stubsDir: string;
   pythonPath: string;
+  skipped?: boolean;
+  warning?: string;
+}
+
+/**
+ * Strips JSONC comments (`// ...`, `/* ... *\/`) and trailing commas outside string literals
+ * so VS Code workspace `.vscode/settings.json` files can be parsed safely without data loss.
+ */
+export function stripJsonCommentsAndTrailingCommas(text: string): string {
+  const input = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+
+  let noComments = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      continue;
+    }
+    if (ch === "/" && input[i + 1] === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n" && input[i] !== "\r") {
+        i++;
+      }
+      if (i < input.length) {
+        noComments += input[i];
+      }
+      continue;
+    }
+    if (ch === "/" && input[i + 1] === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        i++;
+      }
+      i++;
+      continue;
+    }
+    noComments += ch;
+  }
+
+  let out = "";
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j])) {
+        j++;
+      }
+      if (j < noComments.length && (noComments[j] === "}" || noComments[j] === "]")) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+
+  return out;
 }
 
 function normalizePosix(p: string): string {
@@ -36,18 +123,32 @@ export function configureWorkspaceMicroPythonIntelliSense(
 
   fs.mkdirSync(vscodeDir, { recursive: true });
 
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(settingsPath)) {
-    try {
-      settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as Record<string, unknown>;
-    } catch {
-      settings = {};
-    }
-  }
-
   const normStubs = normalizePosix(stubsDir);
   const normRoot = normalizePosix(typingsRootDir ?? path.dirname(stubsDir));
   const normPython = normalizePosix(pythonPath);
+
+  let settings: Record<string, unknown> = {};
+  if (fs.existsSync(settingsPath)) {
+    try {
+      const raw = fs.readFileSync(settingsPath, "utf-8");
+      if (raw.trim()) {
+        const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Root JSON value must be an object.");
+        }
+        settings = parsed as Record<string, unknown>;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        settingsPath,
+        stubsDir: normStubs,
+        pythonPath: normPython,
+        skipped: true,
+        warning: `Could not parse existing settings.json safely (${msg}); left file untouched.`,
+      };
+    }
+  }
 
   const existingExtra = Array.isArray(settings["python.analysis.extraPaths"])
     ? (settings["python.analysis.extraPaths"] as string[])

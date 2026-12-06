@@ -470,7 +470,7 @@
         "espMpremote.autoSetupEnv": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically create a local isolated Python venv and install mpremote + MicroPython stubs on startup."
+          "description": "Automatically create a local isolated Python venv and install mpremote + MicroPython stubs when setting up the environment."
         },
         "espMpremote.autoDownloadPython": {
           "type": "boolean",

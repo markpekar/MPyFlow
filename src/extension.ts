@@ -40,13 +40,15 @@ export function activate(context: vscode.ExtensionContext): void {
     confirmStopRunningScript: (action, label) =>
       execution.confirmStopRunningScript(action, label),
     onBoardFilesChanged: () => explorerProvider.refreshBoardFiles(),
+    runWithUartRecovery: (action, operation) => execution.runWithUartRecovery(action, operation),
   });
 
   explorerProvider = new ExplorerTreeProvider(
     bridge,
     (remotePath) => boardCache.isFileCached(remotePath),
     (actionDescription) => execution.confirmStopRunningScript(actionDescription),
-    (remotePath) => boardCache.removeCachedPath(remotePath)
+    (remotePath) => boardCache.removeCachedPath(remotePath),
+    (actionDescription, operation) => execution.runWithUartRecovery(actionDescription, operation)
   );
 
   const explorerTreeView = vscode.window.createTreeView("espMpremote.explorer", {

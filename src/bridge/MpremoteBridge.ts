@@ -2,6 +2,18 @@ import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as readline from "node:readline";
 
+export const UART_INTERFERENCE_RPC_CODE = -32010;
+
+export class BridgeRpcError extends Error {
+  constructor(
+    public readonly code: number,
+    message: string
+  ) {
+    super(message);
+    this.name = "BridgeRpcError";
+  }
+}
+
 export interface SerialPortInfo {
   port: string;
   description: string;
@@ -177,7 +189,8 @@ export class MpremoteBridge extends EventEmitter {
       this.pending.delete(msg.id);
 
       if (msg.error) {
-        entry.reject(new Error(msg.error.message || `RPC error ${msg.error.code ?? -32000}`));
+        const code = msg.error.code ?? -32000;
+        entry.reject(new BridgeRpcError(code, msg.error.message || `RPC error ${code}`));
       } else {
         entry.resolve(msg.result);
       }
@@ -333,8 +346,16 @@ export class MpremoteBridge extends EventEmitter {
     return this.request<{ exists: boolean; sha256: string | null }>("fs/hash", { path });
   }
 
-  public execCode(code: string, timeoutMs = 0): Promise<{ stdout: string; stderr: string }> {
-    return this.request<{ stdout: string; stderr: string }>("exec/run", { code }, timeoutMs);
+  public execCode(
+    code: string,
+    timeoutMs = 0,
+    softReset = false
+  ): Promise<{ stdout: string; stderr: string }> {
+    return this.request<{ stdout: string; stderr: string }>(
+      "exec/run",
+      { code, softReset },
+      timeoutMs
+    );
   }
 
   public mipInstall(
@@ -355,8 +376,8 @@ export class MpremoteBridge extends EventEmitter {
     return this.request<MipInstallResult>("mip/install", params, timeoutMs);
   }
 
-  public softReset(): Promise<{ ok: boolean }> {
-    return this.request<{ ok: boolean }>("device/softReset");
+  public softReset(skipMain = false): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>("device/softReset", { skipMain });
   }
 
   public hardReset(): Promise<{ ok: boolean }> {

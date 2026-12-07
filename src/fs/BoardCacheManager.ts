@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { MpremoteBridge } from "../bridge/MpremoteBridge";
 import { ManagedEnvironment } from "../env/EnvironmentManager";
+import { UartRecoveryCancelledError } from "../execution/ExecutionController";
 
 export function normalizeFsKey(fsPath: string): string {
   const resolved = path.resolve(fsPath);
@@ -14,6 +15,7 @@ export interface BoardCacheDeps {
   isScriptRunning: () => boolean;
   confirmStopRunningScript: (actionDescription: string, confirmLabel?: string) => Promise<boolean>;
   onBoardFilesChanged: () => void;
+  runWithUartRecovery?: <T>(actionDescription: string, operation: () => PromiseLike<T>) => Promise<T>;
 }
 
 /**
@@ -159,7 +161,18 @@ export class BoardCacheManager {
       ) {
         return;
       }
-      const data = await this.bridge.readFile(cleanRemote);
+      const readOp = () => this.bridge.readFile(cleanRemote);
+      let data: Buffer;
+      try {
+        data = this.deps.runWithUartRecovery
+          ? await this.deps.runWithUartRecovery(`Opening '${cleanRemote}'`, readOp)
+          : await readOp();
+      } catch (err) {
+        if (err instanceof UartRecoveryCancelledError) {
+          return;
+        }
+        throw err;
+      }
       this.prepareCachePath(portDir, localCachePath);
       fs.writeFileSync(localCachePath, data);
     }
@@ -249,13 +262,23 @@ export class BoardCacheManager {
           }
         }
         const content = Buffer.from(doc.getText(), "utf-8");
-        const res = await this.bridge.writeFile(remotePath, content);
+        const writeOp = () => this.bridge.writeFile(remotePath, content);
+        const res = this.deps.runWithUartRecovery
+          ? await this.deps.runWithUartRecovery(`Saving '${remotePath}'`, writeOp)
+          : await writeOp();
         this.deps.onBoardFilesChanged();
         vscode.window.setStatusBarMessage(
           `$(cloud-upload) Saved ${remotePath} to ${this.bridge.currentPort} (${res.bytes} B)`,
           3000
         );
       } catch (err) {
+        if (err instanceof UartRecoveryCancelledError) {
+          vscode.window.setStatusBarMessage(
+            `Saved '${remotePath}' locally only (background jobs kept running)`,
+            4000
+          );
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         vscode.window.showErrorMessage(`Failed to save '${remotePath}' to board: ${msg}`);
       }

@@ -18,26 +18,62 @@ export class ReplTerminal implements vscode.Pseudoterminal {
   private readonly onReplDataBound: (chunk: string) => void;
   private readonly onDeviceStateBound: () => void;
   private isOpen = false;
+  private execRunning = false;
+  private listenersAttached = false;
   private pendingWrites: string[] = [];
+  private pendingReplData: string[] = [];
 
   constructor(private readonly bridge: MpremoteBridge) {
     this.onReplDataBound = (chunk: string) => {
+      if (this.execRunning) {
+        this.pendingReplData.push(chunk);
+        return;
+      }
+      if (!this.isOpen) {
+        this.pendingWrites.push(chunk);
+        return;
+      }
       this.writeEmitter.fire(chunk);
     };
     this.onDeviceStateBound = () => {
       this.nameEmitter.fire(`MPyFlow Terminal (${this.bridge.currentPort ?? "offline"})`);
     };
+    // Subscribe immediately so early replData before open() is buffered in pendingWrites
+    this.attachListeners();
+  }
+
+  private attachListeners(): void {
+    if (this.listenersAttached) {
+      return;
+    }
+    this.listenersAttached = true;
+    this.bridge.on("replData", this.onReplDataBound);
+    this.bridge.on("deviceState", this.onDeviceStateBound);
+  }
+
+  public setExecRunning(running: boolean): void {
+    this.execRunning = running;
+    if (!running && this.pendingReplData.length > 0) {
+      const chunks = this.pendingReplData;
+      this.pendingReplData = [];
+      for (const chunk of chunks) {
+        if (this.isOpen) {
+          this.writeEmitter.fire(chunk);
+        } else {
+          this.pendingWrites.push(chunk);
+        }
+      }
+    }
   }
 
   public open(): void {
     this.isOpen = true;
-    this.bridge.on("replData", this.onReplDataBound);
-    this.bridge.on("deviceState", this.onDeviceStateBound);
+    this.attachListeners();
     const port = this.bridge.currentPort;
     if (port) {
       this.writeEmitter.fire(
         `\x1b[36m[MPyFlow Terminal connected to ${port}]\x1b[0m\r\n` +
-          `\x1b[90mTips: Ctrl+C interrupt, Ctrl+D soft reset, Ctrl+B REPL banner\x1b[0m\r\n`
+          `\x1b[90mTips: Ctrl+C interrupt script, Ctrl+D soft reset (stops timers/BLE), Ctrl+B REPL banner\x1b[0m\r\n`
       );
     } else {
       this.writeEmitter.fire(
@@ -52,8 +88,11 @@ export class ReplTerminal implements vscode.Pseudoterminal {
 
   public close(): void {
     this.isOpen = false;
-    this.bridge.off("replData", this.onReplDataBound);
-    this.bridge.off("deviceState", this.onDeviceStateBound);
+    if (this.listenersAttached) {
+      this.listenersAttached = false;
+      this.bridge.off("replData", this.onReplDataBound);
+      this.bridge.off("deviceState", this.onDeviceStateBound);
+    }
   }
 
   public handleInput(data: string): void {

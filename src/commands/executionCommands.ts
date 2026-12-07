@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { MpremoteBridge } from "../bridge/MpremoteBridge";
-import { ExecutionController } from "../execution/ExecutionController";
+import { ExecutionController, UartRecoveryCancelledError } from "../execution/ExecutionController";
 import { BoardCacheManager } from "../fs/BoardCacheManager";
 import { MPREMOTE_FS_SCHEME } from "../fs/DeviceFileSystemProvider";
 import { DeviceFileTreeItem, LocalFileTreeItem } from "../views/ExplorerTreeProvider";
@@ -68,20 +68,37 @@ export function registerExecutionCommands(deps: ExecutionCommandDeps): vscode.Di
           let code: string;
           let label: string;
           let fileKey: string;
+          let softResetOverride: boolean | undefined;
           if (item instanceof LocalFileTreeItem) {
             label = path.basename(item.fullPath);
             code = fs.readFileSync(item.fullPath, "utf-8");
             fileKey = `local:${item.fullPath}`;
           } else {
             label = item.entry.path;
-            const buf = await bridge.readFile(item.entry.path);
-            code = buf.toString("utf-8");
+            const softResetBeforeRun = vscode.workspace
+              .getConfiguration("espMpremote")
+              .get<boolean>("softResetBeforeRun", true);
+            if (softResetBeforeRun) {
+              // Silence background timers/BLE before reading from flash so we don't soft-reset twice
+              await bridge.softReset(true);
+              const buf = await bridge.readFile(item.entry.path);
+              code = buf.toString("utf-8");
+            } else {
+              const buf = await execution.runWithUartRecovery(
+                `Reading '${item.entry.path}'`,
+                () => bridge.readFile(item.entry.path)
+              );
+              code = buf.toString("utf-8");
+            }
+            softResetOverride = false;
             fileKey = `board:${item.entry.path}`;
           }
-          await execution.runCodeOnDevice(label, code, fileKey, true);
+          await execution.runCodeOnDevice(label, code, fileKey, true, softResetOverride);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          execution.reportRunFailure(msg, runPort);
+          if (err instanceof UartRecoveryCancelledError) {
+            return;
+          }
+          execution.reportRunFailure(err, runPort);
         }
       }
     ),

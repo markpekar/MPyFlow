@@ -48,6 +48,7 @@ Everything lives in one clean sidebar:
 
 ### Interactive MicroPython Terminal
 - **Live streaming output**: `print()` output streams in real time — even for infinite `while True:` loops (no arbitrary 10-second timeout).
+- **Background jobs & REPL monitoring**: After a script exits, MPyFlow stays connected in Friendly REPL (`>>> `) without resetting the board, so async `print()` output from `Timer`, `BLE.irq`, and `Pin.irq` keeps streaming into the terminal. New runs soft-reset first by default (`espMpremote.softResetBeforeRun`) to clear leftover timers/BLE state, or use **Soft Reset (`Ctrl+D`)** anytime to stop background jobs manually.
 - **Interactive `input()` support**: Type directly into the terminal when your script waits for user input.
 - **Smart per-file controls**:
   - **Green ▶** — Run file on board.
@@ -101,6 +102,7 @@ MPyFlow works with any microcontroller supported by `mpremote` and automatically
 | `espMpremote.autoConfigureIntelliSense` | `true` | Automatically configure `.vscode/settings.json` for Pylance / Pyright. |
 | `espMpremote.baudrate` | `115200` | Default serial baudrate. |
 | `espMpremote.reconnectTimeoutMs` | `5000` | Delay before auto-reconnecting after an unexpected USB disconnect (`0` to disable). |
+| `espMpremote.softResetBeforeRun` | `true` | Soft-reset VM before starting a new script run (cleans up leftover `Timer`/`BLE.irq`/`Pin.irq` jobs while keeping Friendly REPL open afterwards). |
 | `espMpremote.enableMockDevice` | `false` | Show virtual `mock://esp32-mvp` simulator for testing without hardware. |
 
 </details>

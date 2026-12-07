@@ -1,7 +1,22 @@
 import * as vscode from "vscode";
-import { MpremoteBridge } from "../bridge/MpremoteBridge";
+import {
+  BridgeRpcError,
+  MpremoteBridge,
+  UART_INTERFERENCE_RPC_CODE,
+} from "../bridge/MpremoteBridge";
 import { ReplTerminal } from "../terminal/ReplTerminal";
 import { ExtensionLogger } from "../utils/ExtensionLogger";
+
+export class UartRecoveryCancelledError extends Error {
+  constructor(message = "Operation cancelled to keep background jobs running") {
+    super(message);
+    this.name = "UartRecoveryCancelledError";
+  }
+}
+
+export function isUartInterferenceError(err: unknown): boolean {
+  return err instanceof BridgeRpcError && err.code === UART_INTERFERENCE_RPC_CODE;
+}
 
 export function isSerialPortDisconnectError(msg: string): boolean {
   return (
@@ -109,7 +124,36 @@ export class ExecutionController {
     }
   }
 
-  public reportRunFailure(msg: string, port: string | null, term?: ReplTerminal): void {
+  public async runWithUartRecovery<T>(
+    actionDescription: string,
+    operation: () => PromiseLike<T>
+  ): Promise<T> {
+    try {
+      return await operation();
+    } catch (err) {
+      if (!isUartInterferenceError(err) || !this.bridge.currentPort) {
+        throw err;
+      }
+      const choice = await vscode.window.showWarningMessage(
+        `${actionDescription} was interrupted by background serial output (e.g. Timer, BLE.irq, or Pin.irq printing to UART). Soft-reset the board to stop background jobs and retry?`,
+        { modal: true },
+        "Soft Reset & Retry"
+      );
+      if (choice !== "Soft Reset & Retry") {
+        throw new UartRecoveryCancelledError();
+      }
+      await this.bridge.softReset(true);
+      return await operation();
+    }
+  }
+
+  public reportRunFailure(
+    msgOrErr: unknown,
+    port: string | null,
+    term?: ReplTerminal,
+    onSoftResetRetry?: () => Promise<void>
+  ): void {
+    const msg = msgOrErr instanceof Error ? msgOrErr.message : String(msgOrErr);
     if (isSerialPortDisconnectError(msg)) {
       const target = port ?? "device";
       const summary =
@@ -141,6 +185,26 @@ export class ExecutionController {
         });
       return;
     }
+    if (isUartInterferenceError(msgOrErr)) {
+      const target = port ?? "device";
+      const summary =
+        `Could not enter Raw REPL on ${target} because background serial output ` +
+        `(e.g. Timer, BLE.irq, or Pin.irq) is flooding UART.`;
+      term?.writeError(`\n${summary}\n(${msg})\n`);
+      this.logger.log(`[ext] UART interference during run on ${target}: ${msg}`);
+      if (onSoftResetRetry) {
+        void vscode.window
+          .showErrorMessage(summary, "Soft Reset & Run")
+          .then(async (choice) => {
+            if (choice === "Soft Reset & Run") {
+              await onSoftResetRetry();
+            }
+          });
+      } else {
+        vscode.window.showErrorMessage(`${summary} Try Soft Reset (Ctrl+D) first.`);
+      }
+      return;
+    }
     term?.writeError(`\nRun failed: ${msg}\n`);
     vscode.window.showErrorMessage(`Run failed: ${msg}`);
   }
@@ -149,7 +213,8 @@ export class ExecutionController {
     label: string,
     code: string,
     fileKey: string | null = null,
-    skipPreStop = false
+    skipPreStop = false,
+    softResetOverride?: boolean
   ): Promise<void> {
     if (!this.bridge.currentPort || this.startingRun) {
       return;
@@ -166,6 +231,12 @@ export class ExecutionController {
         return;
       }
 
+      const softReset =
+        softResetOverride ??
+        vscode.workspace
+          .getConfiguration("espMpremote")
+          .get<boolean>("softResetBeforeRun", true);
+
       const runPort = this.bridge.currentPort;
       const term = this.ensureReplTerminal(false);
       term.writeBanner(`--- Running ${label} on ${runPort} ---`);
@@ -181,8 +252,9 @@ export class ExecutionController {
       const start = Date.now();
 
       runPromise = (async () => {
+        term.setExecRunning(true);
         try {
-          const { stdout, stderr } = await this.bridge.execCode(code, 0);
+          const { stdout, stderr } = await this.bridge.execCode(code, 0, softReset);
           const elapsed = Date.now() - start;
           if (stdout && !streamedAny) {
             term.writeOutput(stdout);
@@ -194,6 +266,9 @@ export class ExecutionController {
           if (isUserInterrupt) {
             term.writeOutput(`\n\x1b[33m--- Stopped (${elapsed} ms) ---\x1b[0m\n`);
             this.logger.log(`--- Stopped (${elapsed} ms) ---`);
+            if (this.bridge.currentPort) {
+              term.writeOutput(">>> ");
+            }
           } else {
             if (stderr) {
               term.writeError(stderr);
@@ -206,18 +281,30 @@ export class ExecutionController {
                 );
               }
             }
-            term.writeDim(`--- Done in ${elapsed} ms ---`);
+            term.writeDim(
+              `--- Done in ${elapsed} ms (REPL ready • Soft Reset / Ctrl+D stops background jobs) ---`
+            );
             this.logger.log(`--- Done in ${elapsed} ms ---`);
+            if (this.bridge.currentPort) {
+              term.writeOutput(">>> ");
+            }
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.reportRunFailure(msg, runPort, term);
+          this.reportRunFailure(
+            err,
+            runPort,
+            term,
+            isUartInterferenceError(err)
+              ? () => this.runCodeOnDevice(label, code, fileKey, true, true)
+              : undefined
+          );
         } finally {
           this.bridge.off("execOutput", onExecOutput);
           if (this.activeExecPromise === runPromise) {
             this.activeExecPromise = null;
             this.setScriptRunning(false);
           }
+          term.setExecRunning(false);
         }
       })();
 

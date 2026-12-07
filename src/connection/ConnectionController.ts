@@ -69,7 +69,8 @@ export class ConnectionController implements vscode.Disposable {
       this.statusBar.tooltip = "Running operation on device";
     } else {
       this.statusBar.text = `$(plug) MPyFlow: ${port}`;
-      this.statusBar.tooltip = "Connected — click to switch device";
+      this.statusBar.tooltip =
+        "Connected — REPL listening (click to switch device). Use Soft Reset (Ctrl+D) to stop background timers/BLE.";
     }
   }
 

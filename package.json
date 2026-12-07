@@ -2,7 +2,7 @@
   "name": "mpyflow",
   "displayName": "MPyFlow",
   "description": "Fast, native-addon-free MicroPython extension for VS Code (ESP32, RP2040/Pico, STM32, ESP8266) powered by a persistent mpremote sidecar.",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "markpekar",
   "license": "MIT",
   "icon": "media/icon.jpg",
@@ -34,13 +34,7 @@
     "Other"
   ],
   "activationEvents": [
-    "workspaceContains:**/*.py",
-    "onView:espMpremote.explorer",
-    "onCommand:espMpremote.connectDevice",
-    "onCommand:espMpremote.openRepl",
-    "onCommand:espMpremote.setupEnvironment",
-    "onCommand:espMpremote.configureIntelliSense",
-    "onCommand:espMpremote.mipInstall"
+    "workspaceContains:**/*.py"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -57,7 +51,8 @@
       "esp-mpremote": [
         {
           "id": "espMpremote.explorer",
-          "name": "MPyFlow"
+          "name": "MPyFlow",
+          "icon": "$(circuit-board)"
         }
       ]
     },
@@ -202,7 +197,7 @@
       {
         "command": "espMpremote.softReset",
         "category": "MPyFlow",
-        "title": "Soft Reset Device — Reboot MicroPython interpreter (Ctrl+D, stops running script)",
+        "title": "Soft Reset Device — Reboot MicroPython VM (Ctrl+D, stops scripts & background timers/BLE)",
         "icon": "$(debug-restart)"
       },
       {
@@ -214,7 +209,7 @@
       {
         "command": "espMpremote.interrupt",
         "category": "MPyFlow",
-        "title": "Interrupt Running Script — Stop code execution on board (Ctrl+C)",
+        "title": "Interrupt Running Script — Stop foreground code execution on board (Ctrl+C)",
         "icon": {
           "light": "media/stop-red.svg",
           "dark": "media/stop-red.svg"
@@ -516,6 +511,11 @@
           "type": "number",
           "default": 5000,
           "description": "Delay in milliseconds before attempting to reconnect after an unexpected device disconnect. Set 0 to disable."
+        },
+        "espMpremote.softResetBeforeRun": {
+          "type": "boolean",
+          "default": true,
+          "description": "Soft-reset the MicroPython VM (Ctrl-A -> Ctrl-D, skipping main.py) before running a script so leftover Timer, BLE.irq, or Pin.irq background jobs are cleaned up while keeping the terminal in Friendly REPL afterwards."
         }
       }
     }

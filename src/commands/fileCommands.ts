@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { MpremoteBridge } from "../bridge/MpremoteBridge";
-import { ExecutionController } from "../execution/ExecutionController";
+import { ExecutionController, UartRecoveryCancelledError } from "../execution/ExecutionController";
 import { BoardCacheManager } from "../fs/BoardCacheManager";
 import { MPREMOTE_FS_SCHEME } from "../fs/DeviceFileSystemProvider";
 import { syncBoardToProject, syncProjectToBoard } from "../fs/ProjectSync";
@@ -140,10 +140,15 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
             if (!(await execution.confirmStopRunningScript(`Creating '${remotePath}' on the board`))) {
               return;
             }
-            await bridge.writeFile(remotePath, Buffer.alloc(0));
+            await execution.runWithUartRecovery(`Creating '${remotePath}' on the board`, () =>
+              bridge.writeFile(remotePath, Buffer.alloc(0))
+            );
             explorerProvider.refreshBoardFiles();
             await boardCache.openBoardFile(remotePath, Buffer.alloc(0));
           } catch (err) {
+            if (err instanceof UartRecoveryCancelledError) {
+              return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             vscode.window.showErrorMessage(`Failed to create '${remotePath}' on board: ${msg}`);
           }
@@ -202,9 +207,15 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
             ) {
               return;
             }
-            await bridge.mkdir(remotePath);
+            await execution.runWithUartRecovery(
+              `Creating folder '${remotePath}' on the board`,
+              () => bridge.mkdir(remotePath)
+            );
             explorerProvider.refreshBoardFiles();
           } catch (err) {
+            if (err instanceof UartRecoveryCancelledError) {
+              return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             vscode.window.showErrorMessage(
               `Failed to create folder '${remotePath}' on board: ${msg}`
@@ -297,10 +308,15 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
           if (execution.isRunning) {
             await execution.stopRunningTaskIfAny();
           }
-          await bridge.removeFile(item.entry.path);
+          await execution.runWithUartRecovery(`Deleting '${item.entry.path}'`, () =>
+            bridge.removeFile(item.entry.path)
+          );
           boardCache.removeCachedPath(item.entry.path);
           explorerProvider.refreshBoardFiles();
         } catch (err) {
+          if (err instanceof UartRecoveryCancelledError) {
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           vscode.window.showErrorMessage(`Delete failed: ${msg}`);
         }
@@ -338,10 +354,16 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
             ) {
               return;
             }
-            await bridge.renameFile(item.entry.path, newPath);
+            await execution.runWithUartRecovery(
+              `Renaming '${item.entry.path}' on the board`,
+              () => bridge.renameFile(item.entry.path, newPath)
+            );
             boardCache.removeCachedPath(item.entry.path);
             explorerProvider.refreshBoardFiles();
           } catch (err) {
+            if (err instanceof UartRecoveryCancelledError) {
+              return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             vscode.window.showErrorMessage(`Rename failed: ${msg}`);
           }
@@ -416,7 +438,9 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
         if (!(await execution.confirmStopRunningScript(`Uploading '${remotePath}' to the board`))) {
           return;
         }
-        const res = await bridge.writeFile(remotePath, content);
+        const res = await execution.runWithUartRecovery(`Uploading '${remotePath}'`, () =>
+          bridge.writeFile(remotePath, content)
+        );
         boardCache.removeCachedPath(remotePath);
         const elapsed = Date.now() - start;
         explorerProvider.refreshBoardFiles();
@@ -424,6 +448,9 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
           `Uploaded ${remotePath} (${res.bytes} bytes) in ${elapsed} ms`
         );
       } catch (err) {
+        if (err instanceof UartRecoveryCancelledError) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         vscode.window.showErrorMessage(`Upload failed: ${msg}`);
       }
@@ -457,17 +484,21 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
       const start = Date.now();
 
       try {
-        const stats = await vscode.window.withProgress(
-          {
-            location: vscode.ProgressLocation.Notification,
-            title: `Uploading '${wsFolder.name}' to ${bridge.currentPort}...`,
-            cancellable: false,
-          },
-          async (progress) =>
-            syncProjectToBoard(bridge, wsFolder.uri.fsPath, (msg) => {
-              logger.log(`[sync] ${msg}`);
-              progress.report({ message: msg });
-            })
+        const stats = await execution.runWithUartRecovery(
+          `Uploading '${wsFolder.name}' to the board`,
+          () =>
+            vscode.window.withProgress(
+              {
+                location: vscode.ProgressLocation.Notification,
+                title: `Uploading '${wsFolder.name}' to ${bridge.currentPort}...`,
+                cancellable: false,
+              },
+              async (progress) =>
+                syncProjectToBoard(bridge, wsFolder.uri.fsPath, (msg) => {
+                  logger.log(`[sync] ${msg}`);
+                  progress.report({ message: msg });
+                })
+            )
         );
 
         const elapsed = Date.now() - start;
@@ -477,6 +508,9 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
         logger.log(`--- ${summary} ---`);
         vscode.window.showInformationMessage(summary);
       } catch (err) {
+        if (err instanceof UartRecoveryCancelledError) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         logger.log(`[sync] Upload failed: ${msg}`);
         vscode.window.showErrorMessage(`Upload project to board failed: ${msg}`);
@@ -516,17 +550,21 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
       const start = Date.now();
 
       try {
-        const stats = await vscode.window.withProgress(
-          {
-            location: vscode.ProgressLocation.Notification,
-            title: `Downloading from ${bridge.currentPort} to '${wsFolder.name}'...`,
-            cancellable: false,
-          },
-          async (progress) =>
-            syncBoardToProject(bridge, wsFolder.uri.fsPath, (msg) => {
-              logger.log(`[sync] ${msg}`);
-              progress.report({ message: msg });
-            })
+        const stats = await execution.runWithUartRecovery(
+          `Downloading from ${bridge.currentPort}`,
+          () =>
+            vscode.window.withProgress(
+              {
+                location: vscode.ProgressLocation.Notification,
+                title: `Downloading from ${bridge.currentPort} to '${wsFolder.name}'...`,
+                cancellable: false,
+              },
+              async (progress) =>
+                syncBoardToProject(bridge, wsFolder.uri.fsPath, (msg) => {
+                  logger.log(`[sync] ${msg}`);
+                  progress.report({ message: msg });
+                })
+            )
         );
 
         const elapsed = Date.now() - start;
@@ -535,6 +573,9 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
         logger.log(`--- ${summary} ---`);
         vscode.window.showInformationMessage(summary);
       } catch (err) {
+        if (err instanceof UartRecoveryCancelledError) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         logger.log(`[sync] Download failed: ${msg}`);
         vscode.window.showErrorMessage(`Download from board failed: ${msg}`);
@@ -577,24 +618,28 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
         );
 
         try {
-          const res = await vscode.window.withProgress(
-            {
-              location: vscode.ProgressLocation.Notification,
-              title: `Installing '${pkg}' via mip...`,
-              cancellable: false,
-            },
-            async (progress) => {
-              const onMipOutput = (line: string) => {
-                logger.log(`[mip] ${line}`);
-                progress.report({ message: line });
-              };
-              bridge.on("mipOutput", onMipOutput);
-              try {
-                return await bridge.mipInstall(pkg, { target: targetDir });
-              } finally {
-                bridge.off("mipOutput", onMipOutput);
-              }
-            }
+          const res = await execution.runWithUartRecovery(
+            `Installing '${pkg}' via mip`,
+            () =>
+              vscode.window.withProgress(
+                {
+                  location: vscode.ProgressLocation.Notification,
+                  title: `Installing '${pkg}' via mip...`,
+                  cancellable: false,
+                },
+                async (progress) => {
+                  const onMipOutput = (line: string) => {
+                    logger.log(`[mip] ${line}`);
+                    progress.report({ message: line });
+                  };
+                  bridge.on("mipOutput", onMipOutput);
+                  try {
+                    return await bridge.mipInstall(pkg, { target: targetDir });
+                  } finally {
+                    bridge.off("mipOutput", onMipOutput);
+                  }
+                }
+              )
           );
 
           boardCache.removeCachedPath(res.target);
@@ -604,6 +649,9 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
             `Installed '${res.package}' to ${bridge.currentPort}:${res.target}`
           );
         } catch (err) {
+          if (err instanceof UartRecoveryCancelledError) {
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           logger.log(`[mip] Install failed: ${msg}`);
           vscode.window.showErrorMessage(`mip install failed for '${pkg}': ${msg}`);

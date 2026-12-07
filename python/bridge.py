@@ -16,6 +16,7 @@ import json
 import os
 import posixpath
 import queue
+import re
 import sys
 import threading
 import time
@@ -37,6 +38,12 @@ except Exception:
     list_ports = None  # type: ignore
 
 try:
+    from mpremote.transport import TransportError, TransportExecError  # type: ignore
+except Exception:
+    TransportError = None  # type: ignore
+    TransportExecError = None  # type: ignore
+
+try:
     from mpremote.transport_serial import SerialTransport  # type: ignore
 except Exception:
     SerialTransport = None  # type: ignore
@@ -48,6 +55,67 @@ except Exception:
 
 
 MOCK_PORT = "mock://esp32-mvp"
+UART_INTERFERENCE_RPC_CODE = -32010
+
+_BANNER_RE = re.compile(
+    r"(?:\r?\n)?MicroPython [^\r\n]*\r?\n"
+    r'(?:Type "help\(\)" for more information\.[^\r\n]*\r?\n)?'
+    r">>> ?"
+)
+
+
+class UartInterferenceError(RuntimeError):
+    """Raised when background serial output corrupts Raw REPL handshakes or FS responses."""
+
+
+def strip_friendly_repl_banner(text: str) -> str:
+    """Strip MicroPython Ctrl-B friendly REPL banners/prompts while keeping async IRQ output."""
+    if not text:
+        return ""
+    cleaned = text
+    if cleaned.startswith(">") and not cleaned.startswith(">>>"):
+        cleaned = cleaned[1:]
+
+    def _replace_banner(match: re.Match[str]) -> str:
+        before = cleaned[: match.start()]
+        after = cleaned[match.end() :]
+        if before.strip("\r\n") and after.strip("\r\n"):
+            return "\r\n"
+        return ""
+
+    cleaned = _BANNER_RE.sub(_replace_banner, cleaned)
+    if cleaned.endswith(">>> "):
+        cleaned = cleaned[:-4]
+    elif cleaned.endswith(">>>"):
+        cleaned = cleaned[:-3]
+    if not cleaned.strip("\r\n"):
+        return ""
+    return cleaned
+
+
+def is_uart_interference_error(
+    exc: BaseException, detect_eval_interference: bool = False
+) -> bool:
+    """Return True when an error likely came from noisy UART output disrupting Raw REPL."""
+    if is_serial_disconnect_error(exc):
+        return False
+    if TransportExecError is not None and isinstance(exc, TransportExecError):
+        return False
+    if TransportError is not None and isinstance(exc, TransportError):
+        return True
+    if detect_eval_interference and isinstance(exc, (SyntaxError, ValueError)):
+        return True
+    msg = str(exc)
+    return any(
+        token in msg
+        for token in (
+            "could not enter raw repl",
+            "unexpected read during raw paste",
+            "could not complete raw paste",
+            "could not exec command",
+            "Timeout waiting for script error trailer",
+        )
+    )
 
 write_lock = threading.Lock()
 port_lock = threading.Lock()
@@ -136,9 +204,12 @@ class MockTransport:
         self._on_repl_data = on_repl_data
         self._line_buf = ""
         self._closed = False
+        self._exec_active = False
         self._interrupt_event = threading.Event()
         self._stdin_queue: "queue.Queue[str]" = queue.Queue()
         self._stdin_line_buf = ""
+        self._bg_lock = threading.Lock()
+        self._bg_timers: List[threading.Timer] = []
         self._globals: Dict[str, Any] = {"__name__": "__main__"}
         self._files: Dict[str, bytes] = {
             "/boot.py": (
@@ -159,6 +230,41 @@ class MockTransport:
         }
         self._dirs = {"/", "/lib"}
         self._emit_banner()
+
+    def _cancel_bg_timers(self) -> None:
+        with self._bg_lock:
+            timers = list(self._bg_timers)
+            self._bg_timers.clear()
+        for timer in timers:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _reset_vm_state(self) -> None:
+        self._cancel_bg_timers()
+        self._globals = {"__name__": "__main__"}
+
+    def _schedule_bg_print(self, delay_s: float, text: str) -> None:
+        if self._closed:
+            return
+        holder: List[Optional[threading.Timer]] = [None]
+
+        def _fire() -> None:
+            with self._bg_lock:
+                if holder[0] in self._bg_timers:
+                    self._bg_timers.remove(holder[0])
+            if not self._closed:
+                self._on_repl_data(str(text))
+
+        timer = threading.Timer(max(0.0, float(delay_s)), _fire)
+        timer.daemon = True
+        holder[0] = timer
+        with self._bg_lock:
+            if self._closed:
+                return
+            self._bg_timers.append(timer)
+            timer.start()
 
     def _emit_banner(self) -> None:
         self._on_repl_data(
@@ -292,8 +398,13 @@ class MockTransport:
                 self._stdin_line_buf += ch
 
     def exec_code(
-        self, code: str, on_output: Optional[Callable[[str], None]] = None
+        self,
+        code: str,
+        on_output: Optional[Callable[[str], None]] = None,
+        soft_reset: bool = False,
     ) -> Tuple[str, str]:
+        if soft_reset:
+            self._reset_vm_state()
         self._interrupt_event.clear()
         self._stdin_line_buf = ""
         while not self._stdin_queue.empty():
@@ -336,11 +447,13 @@ class MockTransport:
                 _flush_out()
                 return val
 
-        # Patch sleep & input helpers in mock globals so infinite loops & input() work in tests
+        # Patch sleep, input & async timer helpers in mock globals so loops, input() & bg jobs work
         self._globals["_mock_sleep"] = _interruptible_sleep
+        self._globals["_mock_bg_print"] = self._schedule_bg_print
         self._globals["input"] = _mock_input
         orig_sleep = time.sleep
         time.sleep = _interruptible_sleep  # type: ignore
+        self._exec_active = True
         try:
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
                 exec(compile(code, "<device>", "exec"), self._globals)
@@ -349,10 +462,20 @@ class MockTransport:
         except Exception:
             err_buf.write(traceback.format_exc())
         finally:
+            self._exec_active = False
             time.sleep = orig_sleep  # type: ignore
 
         _flush_out()
         return out_buf.getvalue(), err_buf.getvalue()
+
+    def exec_code_with_repl_tail(
+        self,
+        code: str,
+        on_output: Optional[Callable[[str], None]] = None,
+        soft_reset: bool = False,
+    ) -> Tuple[str, str, str]:
+        out, err = self.exec_code(code, on_output=on_output, soft_reset=soft_reset)
+        return out, err, ""
 
     def write_repl(self, data: str) -> None:
         for ch in data:
@@ -361,6 +484,7 @@ class MockTransport:
                 self._on_repl_data("^C\r\nKeyboardInterrupt\r\n>>> ")
             elif ch == "\x04":  # Ctrl+D
                 self._line_buf = ""
+                self._reset_vm_state()
                 self._on_repl_data("\r\nMPY: soft reboot\r\n")
                 self._emit_banner()
             elif ch == "\x02":  # Ctrl+B
@@ -400,19 +524,21 @@ class MockTransport:
             err_buf.write(traceback.format_exc())
         return out_buf.getvalue(), err_buf.getvalue()
 
-    def soft_reset(self) -> None:
-        self._globals = {"__name__": "__main__"}
-        self._on_repl_data("\r\nMPY: soft reboot\r\n")
-        self._emit_banner()
+    def soft_reset(self, skip_main: bool = False) -> None:
+        self._reset_vm_state()
+        if not skip_main:
+            self._on_repl_data("\r\nMPY: soft reboot\r\n")
+            self._emit_banner()
 
     def hard_reset(self) -> None:
-        self._globals = {"__name__": "__main__"}
+        self._reset_vm_state()
         self._on_repl_data("\r\n[MOCK] Hard reset (machine.reset())\r\n")
         self._emit_banner()
 
     def interrupt(self) -> None:
         self._interrupt_event.set()
-        self.write_repl("\x03")
+        if not self._exec_active:
+            self.write_repl("\x03")
 
     def info(self) -> Dict[str, Any]:
         return {
@@ -467,12 +593,18 @@ class MockTransport:
 
     def close(self) -> None:
         self._closed = True
+        self._cancel_bg_timers()
 
 
 class RealSerialSession:
     """Wrapper around mpremote.transport_serial.SerialTransport."""
 
-    def __init__(self, port: str, baudrate: int) -> None:
+    def __init__(
+        self,
+        port: str,
+        baudrate: int,
+        on_repl_data: Optional[Callable[[str], None]] = None,
+    ) -> None:
         if SerialTransport is None:
             raise RuntimeError(
                 "mpremote is not installed in this Python environment. "
@@ -480,6 +612,8 @@ class RealSerialSession:
             )
         self.port = port
         self.baudrate = baudrate
+        self._on_repl_data = on_repl_data
+        self._pending_repl_leftover = ""
         self._closed = False
         self._write_lock = threading.Lock()
         self.transport = SerialTransport(port, baudrate=baudrate, wait=0)
@@ -521,30 +655,42 @@ class RealSerialSession:
                 break
             total += len(chunk)
 
-    def _enter_raw_repl_robust(self, max_attempts: int = 3) -> None:
+    def _enter_raw_repl_robust(
+        self, max_attempts: int = 3, soft_reset: bool = False
+    ) -> None:
         """Enter raw REPL reliably even if the board just reset on port open,
         is running a busy main.py loop, or was left in paste/raw-REPL mode."""
         ser = getattr(self.transport, "serial", None)
         if ser is not None:
             ser.timeout = 2.0
 
-        timeouts = (1.5, 2.0, 2.5)
+        timeouts = (3.0, 4.0, 5.0) if soft_reset else (1.5, 2.0, 2.5)
         last_err: Optional[Exception] = None
         for attempt in range(max_attempts):
             try:
+                use_soft_reset = soft_reset
                 if ser is not None and ser.is_open:
-                    # On later retries, send Ctrl-B first in case the board is stuck in raw REPL
-                    if attempt >= 2:
-                        self._safe_write(b"\r\x02", flush=True)
+                    if attempt >= 1 and soft_reset:
+                        # Force-silence high-frequency Timer/BLE UART spammers via raw-REPL soft reset
+                        self._safe_write(b"\r\x03\x03\x01", flush=True)
                         time.sleep(0.05)
-                    # Interrupt any running script (main.py) or paste mode before Ctrl-A
-                    self._safe_write(b"\r\x03\x03", flush=True)
-                    time.sleep(0.05 if attempt == 0 else 0.15)
-                    self._drain_input()
+                        self._safe_write(b"\x04", flush=True)
+                        time.sleep(0.25)
+                        self._drain_input()
+                        use_soft_reset = False
+                    else:
+                        # On later retries, send Ctrl-B first in case the board is stuck in raw REPL
+                        if attempt >= 2:
+                            self._safe_write(b"\r\x02", flush=True)
+                            time.sleep(0.05)
+                        # Interrupt any running script (main.py) or paste mode before Ctrl-A
+                        self._safe_write(b"\r\x03\x03", flush=True)
+                        time.sleep(0.05 if attempt == 0 else 0.15)
+                        self._drain_input()
 
                 timeout_overall = timeouts[min(attempt, len(timeouts) - 1)]
                 self.transport.enter_raw_repl(
-                    soft_reset=False, timeout_overall=timeout_overall
+                    soft_reset=use_soft_reset, timeout_overall=timeout_overall
                 )
                 return
             except Exception as exc:
@@ -562,15 +708,43 @@ class RealSerialSession:
         if last_err is not None:
             raise last_err
 
-    def _in_raw_repl(self, fn: Callable[[], Any]) -> Any:
-        self._enter_raw_repl_robust()
+    def _exit_raw_repl_clean(self) -> str:
+        """Exit raw REPL via Ctrl-B and drain the boilerplate banner while preserving async output."""
+        if self._closed:
+            return ""
+        ser = getattr(self.transport, "serial", None)
+        if ser is None or not ser.is_open:
+            return ""
+        try:
+            self.transport.exit_raw_repl()
+            raw = self.transport.read_until(
+                1, b">>> ", timeout=0.25, timeout_overall=0.5
+            )
+            text = raw.decode("utf-8", errors="replace")
+            return strip_friendly_repl_banner(text)
+        except Exception:
+            return ""
+
+    def _in_raw_repl(
+        self,
+        fn: Callable[[], Any],
+        soft_reset: bool = False,
+        defer_repl_leftover: bool = False,
+        detect_eval_interference: bool = False,
+    ) -> Any:
+        self._pending_repl_leftover = ""
         failed = False
         disconnected = False
         try:
+            self._enter_raw_repl_robust(soft_reset=soft_reset)
             return fn()
         except Exception as exc:
             failed = True
             disconnected = is_serial_disconnect_error(exc)
+            if not disconnected and is_uart_interference_error(
+                exc, detect_eval_interference=detect_eval_interference
+            ):
+                raise UartInterferenceError(str(exc)) from exc
             raise
         finally:
             if not disconnected and not self._closed:
@@ -582,10 +756,12 @@ class RealSerialSession:
                         time.sleep(0.05)
                     except Exception:
                         pass
-                try:
-                    self.transport.exit_raw_repl()
-                except Exception:
-                    pass
+                leftover = self._exit_raw_repl_clean()
+                if leftover:
+                    if defer_repl_leftover:
+                        self._pending_repl_leftover = leftover
+                    elif self._on_repl_data:
+                        self._on_repl_data(leftover)
 
     def listdir(self, path: str) -> List[Dict[str, Any]]:
         norm = "/" if not path else ("/" + path.lstrip("/"))
@@ -610,11 +786,14 @@ class RealSerialSession:
                 )
             return sorted(result, key=lambda item: (not item["isDir"], item["name"]))
 
-        return self._in_raw_repl(_do)
+        return self._in_raw_repl(_do, detect_eval_interference=True)
 
     def read_file(self, path: str) -> bytes:
         norm = "/" + path.lstrip("/")
-        return self._in_raw_repl(lambda: self.transport.fs_readfile(norm, chunk_size=512))
+        return self._in_raw_repl(
+            lambda: self.transport.fs_readfile(norm, chunk_size=512),
+            detect_eval_interference=True,
+        )
 
     def _ensure_dir(self, dir_path: str) -> None:
         norm = "/" + dir_path.lstrip("/")
@@ -658,7 +837,7 @@ class RealSerialSession:
             else:
                 self.transport.fs_rmfile(p)
 
-        self._in_raw_repl(lambda: _rm_recursive(norm))
+        self._in_raw_repl(lambda: _rm_recursive(norm), detect_eval_interference=True)
 
     def rename(self, old_path: str, new_path: str) -> None:
         src = "/" + old_path.lstrip("/")
@@ -676,14 +855,18 @@ class RealSerialSession:
             except FileNotFoundError:
                 return None
 
-        return self._in_raw_repl(_do)
+        return self._in_raw_repl(_do, detect_eval_interference=True)
 
     def mkdir(self, path: str) -> None:
         norm = "/" + path.lstrip("/")
         self._in_raw_repl(lambda: self._ensure_dir(norm))
 
-    def exec_code(
-        self, code: str, on_output: Optional[Callable[[str], None]] = None
+    def _exec_code_impl(
+        self,
+        code: str,
+        on_output: Optional[Callable[[str], None]] = None,
+        soft_reset: bool = False,
+        defer_repl_leftover: bool = False,
     ) -> Tuple[str, str]:
         def _do() -> Tuple[str, str]:
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -720,9 +903,36 @@ class RealSerialSession:
                 err_bytes.decode("utf-8", errors="replace"),
             )
 
-        return self._in_raw_repl(_do)
+        return self._in_raw_repl(
+            _do, soft_reset=soft_reset, defer_repl_leftover=defer_repl_leftover
+        )
 
-    def soft_reset(self) -> None:
+    def exec_code(
+        self,
+        code: str,
+        on_output: Optional[Callable[[str], None]] = None,
+        soft_reset: bool = False,
+    ) -> Tuple[str, str]:
+        return self._exec_code_impl(
+            code, on_output=on_output, soft_reset=soft_reset, defer_repl_leftover=False
+        )
+
+    def exec_code_with_repl_tail(
+        self,
+        code: str,
+        on_output: Optional[Callable[[str], None]] = None,
+        soft_reset: bool = False,
+    ) -> Tuple[str, str, str]:
+        out, err = self._exec_code_impl(
+            code, on_output=on_output, soft_reset=soft_reset, defer_repl_leftover=True
+        )
+        return out, err, self._pending_repl_leftover
+
+    def soft_reset(self, skip_main: bool = False) -> None:
+        if skip_main:
+            # Soft reboot inside raw REPL (Ctrl-A -> Ctrl-D) clears RAM/timers/BLE and skips main.py
+            self._in_raw_repl(lambda: None, soft_reset=True)
+            return
         self._safe_write(b"\x03\x04", flush=True)
 
     def hard_reset(self) -> None:
@@ -1000,7 +1210,13 @@ def dispatch_request(req: Dict[str, Any]) -> None:
                         )
                     )
                 else:
-                    state.session = RealSerialSession(port, baudrate)
+                    state.session = RealSerialSession(
+                        port,
+                        baudrate,
+                        on_repl_data=lambda data: send_notification(
+                            "repl/data", {"data": data}
+                        ),
+                    )
                 state.port = port
 
             state.start_repl_reader()
@@ -1028,7 +1244,8 @@ def dispatch_request(req: Dict[str, Any]) -> None:
             if method == "device/info":
                 result = sess.info()
             elif method == "device/softReset":
-                sess.soft_reset()
+                skip_main = bool(params.get("skipMain", False))
+                sess.soft_reset(skip_main=skip_main)
                 result = {"ok": True}
             elif method == "device/hardReset":
                 sess.hard_reset()
@@ -1077,31 +1294,52 @@ def dispatch_request(req: Dict[str, Any]) -> None:
                     if target
                     else f"Installing {package}..."
                 )
-                send_notification("mip/output", {"data": start_msg})
-                result = sess.mip_install(
-                    package,
-                    target=target,
-                    index=index,
-                    mpy=mpy,
-                    on_output=lambda line: send_notification("mip/output", {"data": line}),
-                )
-                send_notification(
-                    "mip/output",
-                    {
-                        "data": f"Done installing {result.get('package', package)} -> {result.get('target', target or '/lib')}."
-                    },
-                )
+                state.set_state("busy")
+                disconnected = False
+                try:
+                    send_notification("mip/output", {"data": start_msg})
+                    result = sess.mip_install(
+                        package,
+                        target=target,
+                        index=index,
+                        mpy=mpy,
+                        on_output=lambda line: send_notification("mip/output", {"data": line}),
+                    )
+                    send_notification(
+                        "mip/output",
+                        {
+                            "data": f"Done installing {result.get('package', package)} -> {result.get('target', target or '/lib')}."
+                        },
+                    )
+                except Exception as exc:
+                    disconnected = is_serial_disconnect_error(exc)
+                    raise
+                finally:
+                    if not disconnected and state.session is not None:
+                        state.set_state("idle")
             elif method == "exec/run":
                 code = str(params["code"])
+                soft_reset = bool(params.get("softReset", False))
                 state.exec_active = True
+                state.set_state("busy")
+                disconnected = False
                 try:
-                    stdout, stderr = sess.exec_code(
+                    stdout, stderr, leftover_repl = sess.exec_code_with_repl_tail(
                         code,
                         on_output=lambda chunk: send_notification("exec/output", {"data": chunk}),
+                        soft_reset=soft_reset,
                     )
+                except Exception as exc:
+                    disconnected = is_serial_disconnect_error(exc)
+                    raise
                 finally:
                     state.exec_active = False
-                result = {"stdout": stdout, "stderr": stderr}
+                    if not disconnected and state.session is not None:
+                        state.set_state("idle")
+                send_result(req_id, {"stdout": stdout, "stderr": stderr})
+                if leftover_repl:
+                    send_notification("repl/data", {"data": leftover_repl})
+                return
             else:
                 send_error(req_id, -32601, f"Method not found: {method}")
                 return
@@ -1112,7 +1350,10 @@ def dispatch_request(req: Dict[str, Any]) -> None:
         if is_serial_disconnect_error(exc) and isinstance(state.session, RealSerialSession):
             state.handle_unexpected_disconnect(f"{method} failed: {exc}")
         if req_id is not None:
-            send_error(req_id, -32000, str(exc))
+            if isinstance(exc, UartInterferenceError):
+                send_error(req_id, UART_INTERFERENCE_RPC_CODE, str(exc))
+            else:
+                send_error(req_id, -32000, str(exc))
 
 
 def worker_loop() -> None:

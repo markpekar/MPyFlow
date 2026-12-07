@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { DeviceFileEntry, MpremoteBridge, SerialPortInfo } from "../bridge/MpremoteBridge";
+import { UartRecoveryCancelledError } from "../execution/ExecutionController";
 import { loadIgnorePatterns, shouldIgnorePath } from "../fs/ProjectSync";
 
 const IGNORED_LOCAL_DIRS = new Set([
@@ -208,7 +209,11 @@ export class ExplorerTreeProvider
     private readonly bridge: MpremoteBridge,
     private readonly isBoardFileCached?: (remotePath: string) => boolean,
     private readonly confirmStopRunningScript?: (actionDescription: string) => Promise<boolean>,
-    private readonly onBoardPathWritten?: (remotePath: string) => void
+    private readonly onBoardPathWritten?: (remotePath: string) => void,
+    private readonly runWithUartRecovery?: <T>(
+      actionDescription: string,
+      operation: () => PromiseLike<T>
+    ) => Promise<T>
   ) {
     this.bridge.on("deviceState", () => {
       const currentPort = this.bridge.currentPort;
@@ -455,10 +460,21 @@ export class ExplorerTreeProvider
     }
 
     try {
-      const entries = await this.bridge.listDir(dirPath);
+      const listOp = () => this.bridge.listDir(dirPath);
+      const entries = this.runWithUartRecovery
+        ? await this.runWithUartRecovery(`Listing '${dirPath}' on the board`, listOp)
+        : await listOp();
       this.boardDirCache.set(dirPath, entries);
       return mapEntries(entries);
     } catch (err) {
+      if (err instanceof UartRecoveryCancelledError) {
+        const hint = new vscode.TreeItem(
+          "Background job busy — Soft Reset (Ctrl+D) to browse",
+          vscode.TreeItemCollapsibleState.None
+        );
+        hint.iconPath = new vscode.ThemeIcon("info");
+        return [hint];
+      }
       const msg = err instanceof Error ? err.message : String(err);
       vscode.window.showWarningMessage(`Failed to read device directory '${dirPath}': ${msg}`);
       return [];
@@ -538,25 +554,37 @@ export class ExplorerTreeProvider
 
       let copiedCount = 0;
       try {
-        await vscode.window.withProgress(
-          {
-            location: vscode.ProgressLocation.Notification,
-            title: `Copying to ${this.bridge.currentPort}:${targetBoardDir}...`,
-          },
-          async (progress) => {
-            for (const localPath of sourcePaths) {
-              copiedCount += await this.copyLocalPathToBoard(localPath, targetBoardDir, (file) => {
-                progress.report({ message: file });
-              });
+        const transferOp = () =>
+          vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: `Copying to ${this.bridge.currentPort}:${targetBoardDir}...`,
+            },
+            async (progress) => {
+              let count = 0;
+              for (const localPath of sourcePaths) {
+                count += await this.copyLocalPathToBoard(localPath, targetBoardDir, (file) => {
+                  progress.report({ message: file });
+                });
+              }
+              return count;
             }
-          }
-        );
+          );
+        copiedCount = this.runWithUartRecovery
+          ? await this.runWithUartRecovery(
+              `Copying ${sourcePaths.length} item(s) to the board`,
+              transferOp
+            )
+          : await transferOp();
 
         this.refreshBoardFiles();
         vscode.window.showInformationMessage(
           `Copied ${copiedCount} file(s) to ${this.bridge.currentPort}:${targetBoardDir}`
         );
       } catch (err) {
+        if (err instanceof UartRecoveryCancelledError) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         vscode.window.showErrorMessage(`Failed to copy files to board: ${msg}`);
       }
@@ -587,25 +615,37 @@ export class ExplorerTreeProvider
 
         let copiedCount = 0;
         try {
-          await vscode.window.withProgress(
-            {
-              location: vscode.ProgressLocation.Notification,
-              title: `Copying from ${this.bridge.currentPort} to repository...`,
-            },
-            async (progress) => {
-              for (const boardItem of boardItems) {
-                copiedCount += await this.copyBoardPathToLocal(boardItem, targetLocalDir, (file) => {
-                  progress.report({ message: file });
-                });
+          const transferOp = () =>
+            vscode.window.withProgress(
+              {
+                location: vscode.ProgressLocation.Notification,
+                title: `Copying from ${this.bridge.currentPort} to repository...`,
+              },
+              async (progress) => {
+                let count = 0;
+                for (const boardItem of boardItems) {
+                  count += await this.copyBoardPathToLocal(boardItem, targetLocalDir, (file) => {
+                    progress.report({ message: file });
+                  });
+                }
+                return count;
               }
-            }
-          );
+            );
+          copiedCount = this.runWithUartRecovery
+            ? await this.runWithUartRecovery(
+                `Copying ${boardItems.length} item(s) from the board`,
+                transferOp
+              )
+            : await transferOp();
 
           this.refreshViewOnly();
           vscode.window.showInformationMessage(
             `Copied ${copiedCount} file(s) from ${this.bridge.currentPort} to ${path.basename(targetLocalDir)}`
           );
         } catch (err) {
+          if (err instanceof UartRecoveryCancelledError) {
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           vscode.window.showErrorMessage(`Failed to copy files from board: ${msg}`);
         }

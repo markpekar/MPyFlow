@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5
+
+- Added full background-job support (`Timer`, `BLE.irq`, `Pin.irq`, `_thread`) over the persistent serial connection: scripts cleanly hand off from Raw REPL to Friendly REPL (`Ctrl-B`) without resetting after completion, keeping RAM state alive and streaming async `print()` output directly into `MPyFlow Terminal`.
+- Added `espMpremote.softResetBeforeRun` setting (default `true`) and `device/softReset` `skipMain` support (`Ctrl-A` → `Ctrl-D`, skipping `main.py`) so new script runs cleanly tear down leftover timers/BLE handlers and clear RAM before execution (avoiding duplicate resets when running board files via `runTreeFile`).
+- Hardened `python/bridge.py` and `ReplTerminal`: added `strip_friendly_repl_banner()` and `_exit_raw_repl_clean()` to eliminate repeated `MicroPython v... >>> ` banner spam on script exit and filesystem operations while preserving async IRQ output; serialized `exec/run` RPC responses inside `port_lock`; emitted `device/state` `busy`/`idle` transitions during `exec/run` and `mip/install`; and subscribed `ReplTerminal` listeners on construction with `execRunning` buffering to prevent dropped or interleaved output.
+- Added UART interference detection (`UartInterferenceError` / JSON-RPC `-32010` / `BridgeRpcError`) and actionable **Soft Reset & Retry** / **Soft Reset & Run** recovery prompts across `ExecutionController`, `fileCommands`, `BoardCacheManager`, and `ExplorerTreeProvider`, plus robust retry silencing of high-frequency UART spammers on `soft_reset=True`.
+- Improved terminal footer/tips, status-bar tooltip, command titles, and `README.md` documentation to clarify live REPL listening and `Soft Reset (Ctrl+D)` for stopping background jobs; cleaned up `package.json` manifest warnings (removed redundant auto-generated `activationEvents` and added `$(circuit-board)` view icon).
+- Expanded automated test suites (`scripts/test-bridge.mjs` and `scripts/test-user-flows.mjs` Flow 10) covering background timers, live REPL globals, `Ctrl+C` vs `Soft Reset`, `busy`/`idle` transitions, and Python sidecar helpers.
+
 ## 0.1.4
 
 - Fixed `mip/install` on real MicroPython hardware: implemented `_MipOutputStream`, removed duplicate shadowed `mip_install` definitions in `MockTransport` and `RealSerialSession`, forwarded `target`/`index`/`mpy` and live `mip/output` lines, and added recursive parent directory creation (`_ensure_dir`).

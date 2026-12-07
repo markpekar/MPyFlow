@@ -506,6 +506,112 @@ async function run() {
     assert.equal(contexts["espMpremote.isScriptRunning"], false);
     console.log(`[Flow 8] Disconnect without stopping script first OK (${discMs.toFixed(0)} ms)`);
 
+    // Flow 10: Variant 1 Background Jobs (BLE/Timer/IRQ live REPL output, Ctrl+C vs Soft Reset)
+    await commands["espMpremote.connectDevice"](mockDevice);
+    assert.equal(contexts["espMpremote.hasConnectedDevice"], true);
+
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/bg_job.py" },
+      new TextEncoder().encode(
+        "bg_val = 777\n" +
+          "print('BG_STARTED')\n" +
+          "_mock_bg_print(0.15, '[BG] tick 1\\r\\n')\n" +
+          "_mock_bg_print(0.35, '[BG] tick 2\\r\\n')\n"
+      )
+    );
+    commands["espMpremote.refreshFiles"]();
+    const boardForBg = await tree.getChildren(boardSection);
+    const bgJobItem = boardForBg.find((f) => f.label === "bg_job.py");
+    assert.ok(bgJobItem, "bg_job.py should exist on board");
+
+    const term = createdTerminals[0];
+    term.writes.length = 0;
+    await commands["espMpremote.runTreeFile"](bgJobItem);
+    assert.equal(
+      contexts["espMpremote.isScriptRunning"],
+      false,
+      "isScriptRunning must clear immediately after setup script finishes"
+    );
+    const postRunText = term.writes.join("");
+    assert.ok(postRunText.includes("BG_STARTED"), `Missing BG_STARTED in terminal: ${postRunText}`);
+    assert.ok(
+      postRunText.includes("--- Done in") && postRunText.includes("REPL ready"),
+      `Missing Done/REPL-ready footer: ${postRunText}`
+    );
+    assert.ok(postRunText.includes(">>> "), `Missing >>> prompt after Done: ${postRunText}`);
+
+    // Wait while Idle for first async background print
+    await new Promise((r) => setTimeout(r, 220));
+    assert.ok(
+      term.writes.join("").includes("[BG] tick 1"),
+      `Expected [BG] tick 1 while Idle in terminal, got: ${JSON.stringify(term.writes.join(""))}`
+    );
+
+    // Interactive REPL eval against live script globals while Idle
+    const replStartIdx = term.writes.length;
+    term.pty.handleInput("bg_val + 1\r");
+    await new Promise((r) => setTimeout(r, 100));
+    const replEvalText = term.writes.slice(replStartIdx).join("");
+    assert.ok(
+      replEvalText.includes("778"),
+      `Expected live REPL eval 778 from bg_val, got: ${JSON.stringify(replEvalText)}`
+    );
+
+    // Ctrl+C interrupt does NOT kill background job
+    await commands["espMpremote.interrupt"]();
+    await new Promise((r) => setTimeout(r, 250));
+    assert.ok(
+      term.writes.join("").includes("[BG] tick 2"),
+      `Expected [BG] tick 2 to survive interrupt(), got: ${JSON.stringify(term.writes.join(""))}`
+    );
+
+    // Next Run (default softResetBeforeRun=true) clears globals and stops leftover background timers
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/bg_cancel.py" },
+      new TextEncoder().encode(
+        "print('BG_CANCEL_ARMED')\n_mock_bg_print(0.30, '[BG] should_be_cancelled\\r\\n')\n"
+      )
+    );
+    commands["espMpremote.refreshFiles"]();
+    const boardForCancel = await tree.getChildren(boardSection);
+    const bgCancelItem = boardForCancel.find((f) => f.label === "bg_cancel.py");
+    await commands["espMpremote.runTreeFile"](bgCancelItem);
+
+    // Trigger next run via activeTextEditor (tests softResetBeforeRun in runCodeOnDevice)
+    const checkLocalPath = path.join(tmpWs, "check_clean.py");
+    fs.writeFileSync(checkLocalPath, "print('HAS_BG_VAL:', 'bg_val' in globals())\n", "utf-8");
+    activeEditor = {
+      document: {
+        getText: () => fs.readFileSync(checkLocalPath, "utf-8"),
+        uri: { scheme: "file", fsPath: checkLocalPath },
+        fileName: checkLocalPath,
+      },
+    };
+    term.writes.length = 0;
+    await commands["espMpremote.runActiveFile"]();
+    activeEditor = null;
+    assert.ok(
+      term.writes.join("").includes("HAS_BG_VAL: False"),
+      `Expected softResetBeforeRun to clear bg_val, got: ${JSON.stringify(term.writes.join(""))}`
+    );
+    await new Promise((r) => setTimeout(r, 350));
+    assert.ok(
+      !term.writes.join("").includes("[BG] should_be_cancelled"),
+      `Expected softResetBeforeRun to cancel leftover timer, got: ${JSON.stringify(term.writes.join(""))}`
+    );
+
+    // Explicit softReset stops scheduled background timer
+    term.writes.length = 0;
+    await commands["espMpremote.runTreeFile"](bgCancelItem);
+    await commands["espMpremote.softReset"]();
+    await new Promise((r) => setTimeout(r, 350));
+    assert.ok(
+      !term.writes.join("").includes("[BG] should_be_cancelled"),
+      `Expected softReset() to stop background timer, got: ${JSON.stringify(term.writes.join(""))}`
+    );
+    await commands["espMpremote.disconnectDevice"]();
+    console.log("[Flow 10] Background jobs, live REPL globals, interrupt vs softReset OK");
+
     // Flow 9: Graceful deactivate (no 'Channel has been closed' errors)
     for (const sub of ctx.subscriptions) {
       sub.dispose();
@@ -514,7 +620,7 @@ async function run() {
     assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
     console.log("[Flow 9] Graceful deactivate with zero errors OK");
 
-    console.log("\nALL 9 USER-FLOW TESTS PASSED.");
+    console.log("\nALL 10 USER-FLOW TESTS PASSED.");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

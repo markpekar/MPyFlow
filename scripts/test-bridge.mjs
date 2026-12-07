@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -182,10 +183,103 @@ async function main() {
     fs.rmSync(tmpProject, { recursive: true, force: true });
   }
 
-  // 10. Delete temp file and disconnect
+  // 10. Background jobs, softResetBeforeRun, interrupt vs softReset, and busy/idle states
+  states.length = 0;
+  const keepGlobalsRes = await bridge.execCode("x_bg = 123\nprint('KEEP_OK')", 0, false);
+  assert.equal(keepGlobalsRes.stdout.trim(), "KEEP_OK");
+  assert.ok(states.includes("busy") && states.includes("idle"), `Expected busy/idle transitions, got: ${states}`);
+  replChunks.length = 0;
+  bridge.writeRepl("x_bg\r");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(
+    replChunks.join("").includes("123"),
+    `Expected x_bg=123 in REPL after softReset=false, got: ${JSON.stringify(replChunks.join(""))}`
+  );
+
+  // softReset=true clears globals
+  const resetGlobalsRes = await bridge.execCode("print('has_x:', 'x_bg' in globals())", 0, true);
+  assert.equal(resetGlobalsRes.stdout.trim(), "has_x: False");
+
+  // Background print continues arriving via replData after execCode finishes
+  replChunks.length = 0;
+  await bridge.execCode("_mock_bg_print(0.08, '[BG_BRIDGE] tick\\r\\n')", 0, true);
+  await new Promise((r) => setTimeout(r, 180));
+  assert.ok(
+    replChunks.join("").includes("[BG_BRIDGE] tick"),
+    `Expected async replData after execCode finished, got: ${JSON.stringify(replChunks.join(""))}`
+  );
+
+  // Ctrl+C interrupt() does NOT cancel background timers
+  replChunks.length = 0;
+  await bridge.execCode("_mock_bg_print(0.12, '[BG_ALIVE]\\r\\n')", 0, true);
+  await bridge.interrupt();
+  await new Promise((r) => setTimeout(r, 220));
+  assert.ok(
+    replChunks.join("").includes("[BG_ALIVE]"),
+    `Expected background timer to survive interrupt(), got: ${JSON.stringify(replChunks.join(""))}`
+  );
+
+  // execCode(..., softReset=true) cancels leftover background timers
+  replChunks.length = 0;
+  await bridge.execCode("_mock_bg_print(0.18, '[BG_KILLED_EXEC]\\r\\n')", 0, true);
+  await bridge.execCode("print('AFTER_RESET')", 0, true);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(
+    !replChunks.join("").includes("[BG_KILLED_EXEC]"),
+    `Expected softReset=true execCode to cancel leftover bg timer, got: ${JSON.stringify(replChunks.join(""))}`
+  );
+
+  // softReset(true) cancels leftover background timers
+  replChunks.length = 0;
+  await bridge.execCode("_mock_bg_print(0.18, '[BG_KILLED_SR]\\r\\n')", 0, true);
+  await bridge.softReset(true);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(
+    !replChunks.join("").includes("[BG_KILLED_SR]"),
+    `Expected softReset(true) to cancel leftover bg timer, got: ${JSON.stringify(replChunks.join(""))}`
+  );
+  console.log("[10] Background jobs, softResetBeforeRun, interrupt vs softReset & busy/idle OK");
+
+  // 11. Python sidecar helper unit checks (strip_friendly_repl_banner & is_uart_interference_error)
+  const venvPython = path.join(rootDir, ".venv", "Scripts", "python.exe");
+  const pyExe = fs.existsSync(venvPython) ? venvPython : "python";
+  const pyCheck = spawnSync(
+    pyExe,
+    [
+      "-c",
+      [
+        "import importlib.util, sys",
+        "spec = importlib.util.spec_from_file_location('bridge_mod', sys.argv[1])",
+        "m = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(m)",
+        "assert m.strip_friendly_repl_banner('\\r\\nMicroPython v1.24.0 on 2025-01-01; ESP32\\r\\nType \"help()\" for more information.\\r\\n>>> ') == ''",
+        "assert m.strip_friendly_repl_banner('>\\r\\nMicroPython v1.24.0 on 2025-01-01; ESP32\\r\\nType \"help()\" for more information.\\r\\n>>> ') == ''",
+        "assert m.strip_friendly_repl_banner('>>> ') == ''",
+        "before_after = m.strip_friendly_repl_banner('[IRQ] A\\r\\nMicroPython v1.24.0 on 2025-01-01; ESP32\\r\\nType \"help()\" for more information.\\r\\n>>> [IRQ] B\\r\\n')",
+        "assert '[IRQ] A' in before_after and '[IRQ] B' in before_after, repr(before_after)",
+        "assert m.is_uart_interference_error(RuntimeError('could not enter raw repl')) is True",
+        "assert m.is_uart_interference_error(SyntaxError('invalid syntax'), detect_eval_interference=True) is True",
+        "assert m.is_uart_interference_error(SyntaxError('invalid syntax'), detect_eval_interference=False) is False",
+        "if m.TransportError is not None: assert m.is_uart_interference_error(m.TransportError('boom')) is True",
+        "if m.TransportExecError is not None: assert m.is_uart_interference_error(m.TransportExecError(1, 'err')) is False",
+        "assert m.is_uart_interference_error(m.SerialException('port gone')) is False",
+        "print('PY_HELPERS_OK')",
+      ].join("\n"),
+      bridgePath,
+    ],
+    { encoding: "utf-8" }
+  );
+  assert.equal(pyCheck.status, 0, `Python helper check failed: ${pyCheck.stderr || pyCheck.stdout}`);
+  assert.ok(
+    (pyCheck.stdout + pyCheck.stderr).includes("PY_HELPERS_OK"),
+    `Expected PY_HELPERS_OK in output, got stdout=${pyCheck.stdout} stderr=${pyCheck.stderr}`
+  );
+  console.log("[11] Python sidecar banner-strip & UART-interference helpers OK");
+
+  // 12. Delete temp file and disconnect
   await bridge.removeFile("/test_mvp.py");
   await bridge.disconnect();
-  console.log("[10] fs/rm + device/disconnect OK. State transitions:", states);
+  console.log("[12] fs/rm + device/disconnect OK. State transitions:", states);
 
   bridge.dispose();
   console.log("\nALL MVP BRIDGE TESTS PASSED.");

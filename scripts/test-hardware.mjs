@@ -181,10 +181,25 @@ async function main() {
   assert.equal(memRun.stderr, "", `Unexpected mp-mem stderr: ${memRun.stderr}`);
   assert.ok(memRun.stdout.includes("RAM free:") && memRun.stdout.includes("Flash free:"));
 
+  // 14. Consecutive F5-style runs (softReset=true) + interleaved device/stats telemetry
+  for (let i = 1; i <= 5; i++) {
+    const f5Res = await b.execCode(`print('F5_SOFT_RESET_OK', ${i})\n`, 10000, true);
+    assert.equal(f5Res.stderr, "", `Unexpected stderr on F5 run ${i}: ${f5Res.stderr}`);
+    assert.ok(
+      f5Res.stdout.includes(`F5_SOFT_RESET_OK ${i}`),
+      `Expected F5_SOFT_RESET_OK ${i}, got: ${f5Res.stdout}`
+    );
+    if (i === 2) {
+      const midStats = await b.getDeviceStats();
+      assert.ok(typeof midStats.ramFree === "number" && midStats.ramFree > 0);
+    }
+  }
+  console.log("[14] 5 consecutive F5 softReset=true runs + interleaved stats OK");
+
   await b.disconnect();
   b.dispose();
   console.log(
-    `\nALL 13 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
+    `\nALL 14 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
   );
 }
 

@@ -8,7 +8,7 @@
 Zero manual Python setup · Smart board-aware autocomplete · Live interactive terminal · Drag-and-drop file manager  
 Works in **VS Code**, **Cursor**, **Windsurf**, and **VSCodium** (via VS Code Marketplace & Open VSX).
 
-[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/markpekar.mpyflow?label=VS%20Code%20Marketplace&color=007ACC)](https://marketplace.visualstudio.com/items?itemName=markpekar.mpyflow)
+[![VS Code Marketplace](https://badgen.net/vs-marketplace/v/markpekar.mpyflow?color=007ACC)](https://marketplace.visualstudio.com/items?itemName=markpekar.mpyflow)
 [![Open VSX](https://img.shields.io/open-vsx/dt/markpekar/mpyflow?label=Open%20VSX&color=a855f7)](https://open-vsx.org/extension/markpekar/mpyflow)
 [![GitHub Stars](https://img.shields.io/github/stars/markpekar/MPyFlow?style=flat&color=f59e0b)](https://github.com/markpekar/MPyFlow)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3fb950.svg)](./LICENSE)

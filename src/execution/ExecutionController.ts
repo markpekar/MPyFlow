@@ -238,7 +238,7 @@ export class ExecutionController {
           .get<boolean>("softResetBeforeRun", true);
 
       const runPort = this.bridge.currentPort;
-      const term = this.ensureReplTerminal(false);
+      const term = this.ensureReplTerminal(true);
       term.writeBanner(`--- Running ${label} on ${runPort} ---`);
       this.logger.log(`--- Running ${label} on ${runPort} ---`);
       this.setScriptRunning(true, fileKey);

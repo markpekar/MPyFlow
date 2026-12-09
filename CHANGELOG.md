@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.7
+
+- **Fixed Raw REPL `b'ra'` desync & slow `boot.py` soft resets (`python/bridge.py`):**
+  - Handled slow/blocking `/boot.py` scripts (such as Wi-Fi connection loops) during `softResetBeforeRun`: after `soft reboot` clears RAM/timers/BLE, interrupts blocking `boot.py` with `Ctrl-C` after 1.5s instead of looping `Ctrl-D` retries.
+  - Added `_drain_post_raw_repl_stray()` to clear stray RX bytes after `enter_raw_repl()`, added `_exec_raw_no_follow_robust()` to automatically resync Raw REPL and restore `use_raw_paste` on transient `could not exec command (response: b'ra')` desyncs, and prevented `_in_raw_repl()` failure cleanup from sending unintended `Ctrl-D` soft reboots on non-raw-paste errors.
+- **Improved `F5` / `Shift+F5` focus & terminal handling:**
+  - Removed `editorTextFocus` from the `F5` keybinding (`package.json`) and added `visibleTextEditors` Python fallback (`src/commands/executionCommands.ts`) so `F5` runs the open Python file even when focus is outside editor text.
+  - Kept editor focus when running scripts (`ensureReplTerminal(true)` in `src/execution/ExecutionController.ts`) while **Open REPL** continues to focus the terminal.
+  - Intercepted `Shift+F5` (`\x1b[15;2~`, `\x1b[28~`) and `F5` (`\x1b[15~`) escape sequences in `src/terminal/ReplTerminal.ts` so they stop or run scripts cleanly even when focus is inside `MPyFlow Terminal`.
+- **README Badge & Regression Tests:**
+  - Replaced the retired Shields.io VS Code Marketplace badge in `README.md` with the blue `badgen.net` version badge (`#007ACC`).
+  - Added regression coverage in `scripts/test-bridge.mjs` (`_exec_raw_no_follow_robust` & `_in_raw_repl` cleanup), `scripts/test-user-flows.mjs` (Flow 11 terminal `Shift+F5`/`F5` and `visibleTextEditors` fallback), and `scripts/test-hardware.mjs` (Test 14: 5 consecutive `F5` `softReset=true` runs + interleaved `device/stats`).
+
 ## 0.1.6
 
 - **Live Board Telemetry (RAM, Flash, CPU):** Added `device/stats` JSON-RPC endpoint in `python/bridge.py` (`RealSerialSession.stats()`, `MockTransport.stats()`, and `_parse_last_json_dict()` helper) and `MpremoteBridge.getDeviceStats()` / `DeviceStats`. Displays free RAM and Flash directly in the Status Bar (`MPyFlow: <port> · RAM ... · Flash ...`), **On Board** tree description, and **Devices** tooltips (including CPU MHz and free/total RAM & Flash). Automatically refreshes telemetry on connect, reconnect, soft reset, and board file mutations (`onBoardMutated`), plus added `MPyFlow: Refresh Board Memory & Flash Stats` (`espMpremote.refreshDeviceStats`).

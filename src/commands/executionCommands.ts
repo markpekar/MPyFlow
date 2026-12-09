@@ -22,7 +22,9 @@ export function registerExecutionCommands(deps: ExecutionCommandDeps): vscode.Di
         vscode.window.showWarningMessage("Connect a device first before running code.");
         return;
       }
-      const editor = vscode.window.activeTextEditor;
+      const editor =
+        vscode.window.activeTextEditor ??
+        vscode.window.visibleTextEditors?.find((e) => e.document.languageId === "python");
       if (!editor) {
         vscode.window.showWarningMessage("No active editor to run.");
         return;

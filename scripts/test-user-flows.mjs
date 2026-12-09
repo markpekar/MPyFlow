@@ -26,6 +26,7 @@ const commands = {};
 const fsProviders = {};
 const contexts = {};
 let activeEditor = null;
+let visibleEditors = [];
 let nextInputBoxValue = null;
 let nextWarningAnswer = "Delete";
 let activeTerminalListeners = [];
@@ -145,6 +146,9 @@ Module._load = function (request, parent, isMain) {
       window: {
         get activeTextEditor() {
           return activeEditor;
+        },
+        get visibleTextEditors() {
+          return visibleEditors;
         },
         createOutputChannel: () => ({
           appendLine: (s) => {
@@ -644,6 +648,8 @@ async function run() {
     const kbRun = keybindings.find((k) => k.command === "espMpremote.runActiveFile");
     const kbStop = keybindings.find((k) => k.command === "espMpremote.interrupt");
     assert.equal(kbRun?.key, "f5");
+    assert.ok(kbRun?.when?.includes("editorLangId == python"), "F5 keybinding must require Python editor");
+    assert.ok(!kbRun?.when?.includes("editorTextFocus"), "F5 keybinding must work even when editor text is not focused");
     assert.ok(kbRun?.when?.includes("!inDebugMode"), "F5 keybinding must guard !inDebugMode");
     assert.equal(kbStop?.key, "shift+f5");
     assert.ok(kbStop?.when?.includes("!inDebugMode"), "Shift+F5 keybinding must guard !inDebugMode");
@@ -751,8 +757,34 @@ async function run() {
       statusBarMessages.some((m) => m.includes("auto-upload skipped")),
       `Expected skip status bar message, got: ${JSON.stringify(statusBarMessages)}`
     );
-    await commands["espMpremote.interrupt"]();
+    // Terminal Shift+F5 escape sequence must stop a running script cleanly
+    const activeTerm = createdTerminals[0];
+    activeTerm.pty.handleInput("\x1b[15;2~");
     await runBusyPromise;
+    assert.equal(contexts["espMpremote.isScriptRunning"], false, "Terminal Shift+F5 must stop running script");
+
+    // Terminal F5 escape sequence must run open visible Python editor even when activeEditor is null
+    const f5File = path.join(tmpWs, "f5_visible.py");
+    fs.writeFileSync(f5File, "print('TERMINAL_F5_RUN_OK')\n", "utf-8");
+    activeEditor = null;
+    visibleEditors = [
+      {
+        document: {
+          languageId: "python",
+          getText: () => fs.readFileSync(f5File, "utf-8"),
+          uri: { scheme: "file", fsPath: f5File },
+          fileName: f5File,
+        },
+      },
+    ];
+    activeTerm.writes.length = 0;
+    activeTerm.pty.handleInput("\x1b[15~");
+    await new Promise((r) => setTimeout(r, 200));
+    visibleEditors = [];
+    assert.ok(
+      activeTerm.writes.join("").includes("TERMINAL_F5_RUN_OK"),
+      `Expected Terminal F5 to run visible Python editor, got: ${JSON.stringify(activeTerm.writes.join(""))}`
+    );
 
     delete configOverrides.autoUploadOnSave;
     await commands["espMpremote.disconnectDevice"]();

@@ -2,7 +2,7 @@
   "name": "mpyflow",
   "displayName": "MPyFlow — MicroPython IDE (ESP32, Pico, STM32)",
   "description": "Zero-setup MicroPython for VS Code & Cursor (ESP32, RP2040/Pico, STM32, ESP8266): run, sync, live REPL, auto-stubs, no COM-port locks. Powered by mpremote.",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publisher": "markpekar",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -495,7 +495,7 @@
       {
         "command": "espMpremote.runActiveFile",
         "key": "f5",
-        "when": "editorTextFocus && editorLangId == python && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning && !inDebugMode"
+        "when": "editorLangId == python && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning && !inDebugMode"
       },
       {
         "command": "espMpremote.interrupt",

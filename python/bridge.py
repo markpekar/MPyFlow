@@ -672,43 +672,90 @@ class RealSerialSession:
                 break
             total += len(chunk)
 
+    def _drain_post_raw_repl_stray(self) -> None:
+        ser = getattr(self.transport, "serial", None)
+        time.sleep(0.02)
+        if ser is not None and ser.is_open and ser.in_waiting > 1:
+            log(f"Draining {ser.in_waiting} stray bytes after enter_raw_repl")
+            self._drain_input(max_seconds=0.15)
+            self._safe_write(b"\x01", flush=True)
+            self.transport.read_until(
+                1, b"raw REPL; CTRL-B to exit\r\n", timeout_overall=1.5
+            )
+
     def _enter_raw_repl_robust(
         self, max_attempts: int = 3, soft_reset: bool = False
     ) -> None:
         """Enter raw REPL reliably even if the board just reset on port open,
-        is running a busy main.py loop, or was left in paste/raw-REPL mode."""
+        is running a busy main.py loop, has a slow boot.py, or was left in paste/raw-REPL mode."""
         ser = getattr(self.transport, "serial", None)
         if ser is not None:
             ser.timeout = 2.0
 
-        timeouts = (3.0, 4.0, 5.0) if soft_reset else (1.5, 2.0, 2.5)
+        timeouts = (1.5, 2.0, 2.5)
         last_err: Optional[Exception] = None
         for attempt in range(max_attempts):
             try:
-                use_soft_reset = soft_reset
-                if ser is not None and ser.is_open:
-                    if attempt >= 1 and soft_reset:
-                        # Force-silence high-frequency Timer/BLE UART spammers via raw-REPL soft reset
-                        self._safe_write(b"\r\x03\x03\x01", flush=True)
-                        time.sleep(0.05)
-                        self._safe_write(b"\x04", flush=True)
-                        time.sleep(0.25)
-                        self._drain_input()
-                        use_soft_reset = False
-                    else:
-                        # On later retries, send Ctrl-B first in case the board is stuck in raw REPL
-                        if attempt >= 2:
-                            self._safe_write(b"\r\x02", flush=True)
-                            time.sleep(0.05)
-                        # Interrupt any running script (main.py) or paste mode before Ctrl-A
-                        self._safe_write(b"\r\x03\x03", flush=True)
-                        time.sleep(0.05 if attempt == 0 else 0.15)
-                        self._drain_input()
-
                 timeout_overall = timeouts[min(attempt, len(timeouts) - 1)]
+                if soft_reset:
+                    if attempt == 0:
+                        if ser is not None and ser.is_open:
+                            self._safe_write(b"\r\x03\x03", flush=True)
+                            time.sleep(0.05)
+                            self._drain_input()
+                        self.transport.enter_raw_repl(
+                            soft_reset=False, timeout_overall=timeout_overall
+                        )
+                    else:
+                        # Force-silence high-frequency Timer/BLE UART spammers into raw REPL
+                        if ser is not None and ser.is_open:
+                            self._safe_write(b"\r\x03\x03\x01", flush=True)
+                            time.sleep(0.05)
+                            self._drain_input(max_seconds=0.1)
+
+                    if ser is not None and ser.is_open:
+                        self._safe_write(b"\x04", flush=True)
+                    sr_data = self.transport.read_until(
+                        1, b"soft reboot\r\n", timeout_overall=2.0
+                    )
+                    if attempt == 0 and not sr_data.endswith(b"soft reboot\r\n"):
+                        raise RuntimeError("soft reboot banner not received")
+
+                    data = self.transport.read_until(
+                        1, b"raw REPL; CTRL-B to exit\r\n", timeout_overall=1.5
+                    )
+                    if data.endswith(b"raw REPL; CTRL-B to exit\r\n"):
+                        self.transport.in_raw_repl = True
+                        self._drain_post_raw_repl_stray()
+                        return
+
+                    # Slow/blocking boot.py (e.g. Wi-Fi connect): soft reboot already cleared RAM/timers;
+                    # interrupt boot.py instead of sending another Ctrl-D.
+                    log("Slow/blocking boot.py during soft reset; interrupting boot.py with Ctrl-C")
+                    if ser is not None and ser.is_open:
+                        self._safe_write(b"\r\x03\x03", flush=True)
+                        time.sleep(0.1)
+                        self._drain_input(max_seconds=0.2)
+                    self.transport.enter_raw_repl(
+                        soft_reset=False, timeout_overall=2.0
+                    )
+                    self._drain_post_raw_repl_stray()
+                    return
+
+                if ser is not None and ser.is_open:
+                    # On later retries, send Ctrl-B first in case the board is stuck in raw REPL
+                    if attempt >= 2:
+                        self._safe_write(b"\r\x02", flush=True)
+                        time.sleep(0.05)
+                    # Interrupt any running script (main.py) or paste mode before Ctrl-A
+                    self._safe_write(b"\r\x03\x03", flush=True)
+                    time.sleep(0.05 if attempt == 0 else 0.15)
+                    self._drain_input()
+
                 self.transport.enter_raw_repl(
-                    soft_reset=use_soft_reset, timeout_overall=timeout_overall
+                    soft_reset=False, timeout_overall=timeout_overall
                 )
+                self._drain_post_raw_repl_stray()
                 return
             except Exception as exc:
                 if is_serial_disconnect_error(exc):
@@ -735,7 +782,7 @@ class RealSerialSession:
         try:
             self.transport.exit_raw_repl()
             raw = self.transport.read_until(
-                1, b">>> ", timeout=0.25, timeout_overall=0.5
+                1, b">>> ", timeout=0.35, timeout_overall=0.6
             )
             text = raw.decode("utf-8", errors="replace")
             return strip_friendly_repl_banner(text)
@@ -751,12 +798,14 @@ class RealSerialSession:
     ) -> Any:
         self._pending_repl_leftover = ""
         failed = False
+        failed_exc: Optional[BaseException] = None
         disconnected = False
         try:
             self._enter_raw_repl_robust(soft_reset=soft_reset)
             return fn()
         except Exception as exc:
             failed = True
+            failed_exc = exc
             disconnected = is_serial_disconnect_error(exc)
             if not disconnected and is_uart_interference_error(
                 exc, detect_eval_interference=detect_eval_interference
@@ -768,9 +817,15 @@ class RealSerialSession:
                 ser = getattr(self.transport, "serial", None)
                 if failed and ser is not None and ser.is_open:
                     try:
-                        # Unstick raw-paste mode (Ctrl-D) and interrupt any partial command (Ctrl-C)
-                        self._safe_write(b"\x04\r\x03\x03")
+                        err_msg = str(failed_exc).lower() if failed_exc is not None else ""
+                        if "raw paste" in err_msg:
+                            # Unstick raw-paste mode (Ctrl-D) and interrupt any partial command (Ctrl-C)
+                            self._safe_write(b"\x04\r\x03\x03")
+                        else:
+                            # Interrupt without triggering an accidental Raw-REPL soft reboot
+                            self._safe_write(b"\r\x03\x03")
                         time.sleep(0.05)
+                        self._drain_input(max_seconds=0.15)
                     except Exception:
                         pass
                 leftover = self._exit_raw_repl_clean()
@@ -878,6 +933,45 @@ class RealSerialSession:
         norm = "/" + path.lstrip("/")
         self._in_raw_repl(lambda: self._ensure_dir(norm))
 
+    def _exec_raw_no_follow_robust(self, code: str) -> None:
+        had_raw_paste = getattr(self.transport, "use_raw_paste", True)
+        try:
+            self.transport.exec_raw_no_follow(code)
+            return
+        except Exception as exc:
+            if is_serial_disconnect_error(exc):
+                raise
+            msg = str(exc).lower()
+            is_exec_err = TransportExecError is not None and isinstance(
+                exc, TransportExecError
+            )
+            is_desync = (
+                (
+                    TransportError is not None
+                    and isinstance(exc, TransportError)
+                    and not is_exec_err
+                )
+                or "could not exec command" in msg
+                or "could not enter raw repl" in msg
+                or "unexpected read during raw paste" in msg
+                or "could not complete raw paste" in msg
+            )
+            if not is_desync:
+                raise
+            log(
+                f"exec_raw_no_follow desync ({exc}); resyncing Raw REPL and retrying once"
+            )
+            self._safe_write(b"\x03\x03", flush=True)
+            time.sleep(0.05)
+            self._drain_input(max_seconds=0.2)
+            self._safe_write(b"\x02", flush=True)
+            time.sleep(0.05)
+            self._drain_input(max_seconds=0.15)
+            if hasattr(self.transport, "use_raw_paste"):
+                self.transport.use_raw_paste = had_raw_paste
+            self._enter_raw_repl_robust(soft_reset=False)
+            self.transport.exec_raw_no_follow(code)
+
     def _exec_code_impl(
         self,
         code: str,
@@ -900,7 +994,7 @@ class RealSerialSession:
                 if on_output:
                     on_output(text)
 
-            self.transport.exec_raw_no_follow(code)
+            self._exec_raw_no_follow_robust(code)
             # Wait indefinitely for stdout (supports infinite loops), but bound stderr EOF to 5s
             # so a board that disconnects right after finishing never hangs forever.
             data = self.transport.read_until(1, b"\x04", timeout=None, data_consumer=_consumer)

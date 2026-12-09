@@ -96,6 +96,18 @@ export class ReplTerminal implements vscode.Pseudoterminal {
   }
 
   public handleInput(data: string): void {
+    if (data === "\x1b[15;2~" || data === "\x1b[28~") {
+      if (this.execRunning) {
+        void vscode.commands.executeCommand("espMpremote.interrupt");
+      }
+      return;
+    }
+    if (data === "\x1b[15~") {
+      if (!this.execRunning) {
+        void vscode.commands.executeCommand("espMpremote.runActiveFile");
+      }
+      return;
+    }
     if (!this.bridge.currentPort) {
       this.writeEmitter.fire("\r\n\x1b[31mNot connected to any device.\x1b[0m\r\n");
       return;

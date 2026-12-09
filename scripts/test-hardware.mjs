@@ -9,6 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const { MpremoteBridge } = require(path.join(rootDir, "dist", "bridge", "MpremoteBridge.js"));
+const { PROJECT_TEMPLATES } = require(path.join(rootDir, "dist", "commands", "projectTemplates.js"));
 
 async function main() {
   const b = new MpremoteBridge(
@@ -115,10 +116,75 @@ async function main() {
   console.log("[10] Live REPL roundtrip:", JSON.stringify(replOut));
   assert.ok(replOut.includes("42"), "Expected 42 in live REPL output");
 
+  // 11. Nested relative auto-upload write + import execution + cleanup
+  const autoDir = "/_ext_hw_auto";
+  try { await b.removeFile(autoDir); } catch {}
+  await b.writeFile(`${autoDir}/sub/helper.py`, Buffer.from("VALUE = 1234\n", "utf-8"));
+  const importRes = await b.execCode(
+    "import sys\nsys.path.insert(0, '/_ext_hw_auto/sub')\nimport helper\nprint('AUTO_HELPER:', helper.VALUE)\n",
+    10000
+  );
+  console.log("[11] Nested auto-upload helper import:", JSON.stringify(importRes.stdout.trim()));
+  assert.ok(importRes.stdout.includes("AUTO_HELPER: 1234"), "Expected nested auto-uploaded helper to import");
+  assert.equal(importRes.stderr, "", "Unexpected stderr on nested auto-upload import");
+  await b.removeFile(autoDir);
+
+  // 12. Real hardware RAM / Flash / CPU telemetry (device/stats)
+  const hwStats = await b.getDeviceStats();
+  console.log("[12] device/stats on real hardware:", hwStats);
+  assert.ok(typeof hwStats.ramFree === "number" && hwStats.ramFree > 0, "Expected positive ramFree on board");
+  assert.ok(typeof hwStats.ramTotal === "number" && hwStats.ramTotal >= hwStats.ramFree, "Expected ramTotal >= ramFree");
+  assert.ok(typeof hwStats.flashTotal === "number" && hwStats.flashTotal > 0, "Expected positive flashTotal on board");
+  assert.ok(typeof hwStats.flashFree === "number" && hwStats.flashFree <= hwStats.flashTotal, "Expected flashFree <= flashTotal");
+  assert.ok(typeof hwStats.freqMhz === "number" && hwStats.freqMhz > 0, "Expected positive freqMhz on board");
+
+  // 13. Compile all 5 project templates & 15 snippets on real MicroPython interpreter + run blank & mp-mem
+  const stripSnippetPlaceholders = (lines) =>
+    lines
+      .join("\n")
+      .replace(/\$\{\d+:([^}]*)\}/g, "$1")
+      .replace(/\$\d+/g, "");
+
+  const snippetsRaw = JSON.parse(
+    fs.readFileSync(path.join(rootDir, "snippets", "micropython.json"), "utf-8")
+  );
+  const compilePayloads = [];
+  for (const tpl of PROJECT_TEMPLATES) {
+    compilePayloads.push([`tpl:${tpl.id}:boot.py`, tpl.bootPy]);
+    compilePayloads.push([`tpl:${tpl.id}:main.py`, tpl.mainPy]);
+  }
+  for (const [name, entry] of Object.entries(snippetsRaw)) {
+    compilePayloads.push([`snippet:${entry.prefix}`, stripSnippetPlaceholders(entry.body)]);
+  }
+  const compileCheckScript =
+    `items = ${JSON.stringify(compilePayloads)}\n` +
+    "for label, src in items:\n" +
+    "    compile(src, label, 'exec')\n" +
+    "print('COMPILED_OK', len(items))\n";
+  const compileRes = await b.execCode(compileCheckScript, 15000);
+  console.log("[13a] Real board compile check:", JSON.stringify(compileRes.stdout.trim()));
+  assert.equal(compileRes.stderr, "", `Unexpected compile stderr: ${compileRes.stderr}`);
+  assert.ok(
+    compileRes.stdout.includes(`COMPILED_OK ${compilePayloads.length}`),
+    `Expected COMPILED_OK ${compilePayloads.length}, got: ${compileRes.stdout}`
+  );
+
+  const blankTpl = PROJECT_TEMPLATES.find((t) => t.id === "blank");
+  const blankRun = await b.execCode(blankTpl.mainPy, 10000);
+  console.log("[13b] Blank template run:", JSON.stringify(blankRun.stdout.trim()));
+  assert.equal(blankRun.stderr, "", `Unexpected blank template stderr: ${blankRun.stderr}`);
+  assert.ok(blankRun.stdout.includes("MPyFlow ready on"), "Expected blank template greeting");
+
+  const memSnippet = Object.values(snippetsRaw).find((s) => s.prefix === "mp-mem");
+  const memRun = await b.execCode(stripSnippetPlaceholders(memSnippet.body), 10000);
+  console.log("[13c] mp-mem snippet run:", JSON.stringify(memRun.stdout.trim()));
+  assert.equal(memRun.stderr, "", `Unexpected mp-mem stderr: ${memRun.stderr}`);
+  assert.ok(memRun.stdout.includes("RAM free:") && memRun.stdout.includes("Flash free:"));
+
   await b.disconnect();
   b.dispose();
   console.log(
-    `\nALL 10 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
+    `\nALL 13 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
   );
 }
 

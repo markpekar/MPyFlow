@@ -51,6 +51,15 @@ async function main() {
   console.log("[3] device/info:", info);
   assert.equal(info.isMock, true);
 
+  // 3b. Device stats (RAM / Flash / CPU telemetry)
+  const stats = await bridge.getDeviceStats();
+  console.log("[3b] device/stats:", stats);
+  assert.ok(typeof stats.ramFree === "number" && stats.ramFree > 0, "Expected positive ramFree");
+  assert.ok(typeof stats.ramTotal === "number" && stats.ramTotal >= stats.ramFree, "Expected ramTotal >= ramFree");
+  assert.ok(typeof stats.flashTotal === "number" && stats.flashTotal > 0, "Expected positive flashTotal");
+  assert.ok(typeof stats.flashFree === "number" && stats.flashFree <= stats.flashTotal, "Expected flashFree <= flashTotal");
+  assert.equal(stats.freqMhz, 240);
+
   // 4. List root directory (warm latency test)
   const tLs = performance.now();
   const rootEntries = await bridge.listDir("/");

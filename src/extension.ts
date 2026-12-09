@@ -5,9 +5,11 @@ import { registerDeviceCommands } from "./commands/deviceCommands";
 import { registerEnvCommands } from "./commands/envCommands";
 import { registerExecutionCommands } from "./commands/executionCommands";
 import { registerFileCommands } from "./commands/fileCommands";
+import { registerProjectCommands } from "./commands/projectCommands";
 import { ConnectionController } from "./connection/ConnectionController";
 import { EnvController } from "./env/EnvController";
 import { ExecutionController } from "./execution/ExecutionController";
+import { AutoUploadManager } from "./fs/AutoUploadManager";
 import { BoardCacheManager } from "./fs/BoardCacheManager";
 import { DeviceFileSystemProvider, MPREMOTE_FS_SCHEME } from "./fs/DeviceFileSystemProvider";
 import { ExtensionLogger } from "./utils/ExtensionLogger";
@@ -61,6 +63,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const connection = new ConnectionController(bridge, logger, {
     onDisconnected: () => execution.setScriptRunning(false),
     onReconnected: () => explorerProvider.refreshViewOnly(),
+    onStatsUpdated: (stats) => explorerProvider.setDeviceStats(stats),
   });
 
   envController = new EnvController(
@@ -73,6 +76,19 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   const deviceFsProvider = new DeviceFileSystemProvider(bridge);
+  const onBoardMutated = (): void => {
+    if (!execution.isRunning) {
+      void connection.refreshDeviceStats();
+    }
+  };
+  const autoUpload = new AutoUploadManager({
+    bridge,
+    boardCache,
+    execution,
+    explorerProvider,
+    logger,
+    onBoardMutated,
+  });
 
   // Initialize state & listeners only after all controllers and providers are constructed
   execution.setScriptRunning(false);
@@ -90,6 +106,7 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     connection,
     boardCache.registerSaveListener(),
+    autoUpload.registerSaveListener(),
     execution.registerTerminalCloseListener(),
     vscode.workspace.registerFileSystemProvider(MPREMOTE_FS_SCHEME, deviceFsProvider, {
       isCaseSensitive: true,
@@ -115,6 +132,12 @@ export function activate(context: vscode.ExtensionContext): void {
       explorerProvider,
       boardCache,
       execution,
+      onBoardMutated,
+    }),
+    ...registerProjectCommands({
+      envController,
+      explorerProvider,
+      logger,
     }),
     ...registerEnvCommands(envController)
   );

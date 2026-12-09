@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { DeviceFileEntry, MpremoteBridge, SerialPortInfo } from "../bridge/MpremoteBridge";
+import { DeviceFileEntry, DeviceStats, MpremoteBridge, SerialPortInfo } from "../bridge/MpremoteBridge";
+import { formatBytesShort } from "../connection/ConnectionController";
 import { UartRecoveryCancelledError } from "../execution/ExecutionController";
 import { loadIgnorePatterns, shouldIgnorePath } from "../fs/ProjectSync";
 
@@ -23,11 +24,15 @@ export class SectionTreeItem extends vscode.TreeItem {
     public readonly sectionId: SectionId,
     label: string,
     description?: string,
-    collapsibleState: vscode.TreeItemCollapsibleState = vscode.TreeItemCollapsibleState.Expanded
+    collapsibleState: vscode.TreeItemCollapsibleState = vscode.TreeItemCollapsibleState.Expanded,
+    tooltip?: string
   ) {
     super(label, collapsibleState);
     this.description = description;
     this.contextValue = `section-${sectionId}`;
+    if (tooltip) {
+      this.tooltip = tooltip;
+    }
 
     const iconMap: Partial<Record<SectionId, string>> = {
       board: "chip",
@@ -43,13 +48,35 @@ export class SectionTreeItem extends vscode.TreeItem {
 export class DeviceTreeItem extends vscode.TreeItem {
   constructor(
     public readonly portInfo: SerialPortInfo,
-    public readonly isConnected: boolean
+    public readonly isConnected: boolean,
+    stats?: DeviceStats | null
   ) {
     super(portInfo.port, vscode.TreeItemCollapsibleState.None);
 
     const statusLabel = isConnected ? "connected" : "offline";
     this.description = `${portInfo.description} [${statusLabel}]`;
-    this.tooltip = `${portInfo.port}\n${portInfo.description}\nHWID: ${portInfo.hwid || "n/a"}\nStatus: ${statusLabel}`;
+    const tooltipLines = [
+      portInfo.port,
+      portInfo.description,
+      `HWID: ${portInfo.hwid || "n/a"}`,
+      `Status: ${statusLabel}`,
+    ];
+    if (isConnected && stats) {
+      if (stats.freqMhz !== null) {
+        tooltipLines.push(`CPU: ${stats.freqMhz} MHz`);
+      }
+      if (stats.ramFree !== null && stats.ramTotal !== null) {
+        tooltipLines.push(
+          `RAM free: ${formatBytesShort(stats.ramFree)} / ${formatBytesShort(stats.ramTotal)}`
+        );
+      }
+      if (stats.flashFree !== null && stats.flashTotal !== null) {
+        tooltipLines.push(
+          `Flash free: ${formatBytesShort(stats.flashFree)} / ${formatBytesShort(stats.flashTotal)}`
+        );
+      }
+    }
+    this.tooltip = tooltipLines.join("\n");
     this.contextValue = isConnected ? "device-connected" : "device-offline";
 
     if (isConnected) {
@@ -203,6 +230,7 @@ export class ExplorerTreeProvider
   private lastScanError: string | null = null;
   private lastConnectedPort: string | null = null;
   private runningFileKey: string | null = null;
+  private deviceStats: DeviceStats | null = null;
   private boardDirCache = new Map<string, DeviceFileEntry[]>();
 
   constructor(
@@ -222,10 +250,16 @@ export class ExplorerTreeProvider
         this.boardDirCache.clear();
         if (!currentPort) {
           this.runningFileKey = null;
+          this.deviceStats = null;
         }
         this._onDidChangeTreeData.fire();
       }
     });
+  }
+
+  public setDeviceStats(stats: DeviceStats | null): void {
+    this.deviceStats = stats;
+    this._onDidChangeTreeData.fire();
   }
 
   public setRunningFile(key: string | null): void {
@@ -304,14 +338,43 @@ export class ExplorerTreeProvider
           : wsFolders.length === 1
             ? wsFolders[0].name
             : `${wsFolders.length} folders`;
+      const boardStatsParts: string[] = [];
+      const boardTooltipLines: string[] = [];
+      if (connectedPort && this.deviceStats) {
+        if (this.deviceStats.ramFree !== null) {
+          boardStatsParts.push(`RAM ${formatBytesShort(this.deviceStats.ramFree)}`);
+        }
+        if (this.deviceStats.flashFree !== null) {
+          boardStatsParts.push(`Flash ${formatBytesShort(this.deviceStats.flashFree)}`);
+        }
+        if (this.deviceStats.freqMhz !== null) {
+          boardTooltipLines.push(`CPU: ${this.deviceStats.freqMhz} MHz`);
+        }
+        if (this.deviceStats.ramFree !== null && this.deviceStats.ramTotal !== null) {
+          boardTooltipLines.push(
+            `RAM free: ${formatBytesShort(this.deviceStats.ramFree)} / ${formatBytesShort(this.deviceStats.ramTotal)}`
+          );
+        }
+        if (this.deviceStats.flashFree !== null && this.deviceStats.flashTotal !== null) {
+          boardTooltipLines.push(
+            `Flash free: ${formatBytesShort(this.deviceStats.flashFree)} / ${formatBytesShort(this.deviceStats.flashTotal)}`
+          );
+        }
+      }
+      const boardDesc = connectedPort
+        ? boardStatsParts.length > 0
+          ? `${connectedPort} • ${boardStatsParts.join(" · ")}`
+          : connectedPort
+        : "not connected";
       return [
         new SectionTreeItem(
           "board",
           "On Board",
-          connectedPort ?? "not connected",
+          boardDesc,
           connectedPort
             ? vscode.TreeItemCollapsibleState.Expanded
-            : vscode.TreeItemCollapsibleState.Collapsed
+            : vscode.TreeItemCollapsibleState.Collapsed,
+          boardTooltipLines.length > 0 ? boardTooltipLines.join("\n") : undefined
         ),
         new SectionTreeItem(
           "repo",
@@ -398,7 +461,7 @@ export class ExplorerTreeProvider
       }
       const activePort = this.bridge.currentPort;
       const items: vscode.TreeItem[] = this.ports.map(
-        (p) => new DeviceTreeItem(p, activePort === p.port)
+        (p) => new DeviceTreeItem(p, activePort === p.port, this.deviceStats)
       );
       const hasHardwarePort = this.ports.some((p) => !p.isMock);
       if (!hasHardwarePort) {
@@ -485,6 +548,25 @@ export class ExplorerTreeProvider
     try {
       const entries = fs.readdirSync(dirPath, { withFileTypes: true });
       const filtered = entries.filter((e) => !IGNORED_LOCAL_DIRS.has(e.name));
+      if (filtered.length === 0) {
+        const isWorkspaceRoot = (vscode.workspace.workspaceFolders ?? []).some(
+          (f) => path.resolve(f.uri.fsPath) === path.resolve(dirPath)
+        );
+        if (isWorkspaceRoot) {
+          const initItem = new vscode.TreeItem(
+            "Initialize MicroPython Project...",
+            vscode.TreeItemCollapsibleState.None
+          );
+          initItem.iconPath = new vscode.ThemeIcon("rocket");
+          initItem.tooltip =
+            "Create starter boot.py, main.py, and .mpyignore in this folder";
+          initItem.command = {
+            command: "espMpremote.initProject",
+            title: "Initialize MicroPython Project",
+          };
+          return [initItem];
+        }
+      }
       filtered.sort((a, b) => {
         if (a.isDirectory() !== b.isDirectory()) {
           return a.isDirectory() ? -1 : 1;

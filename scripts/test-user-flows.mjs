@@ -29,10 +29,16 @@ let activeEditor = null;
 let nextInputBoxValue = null;
 let nextWarningAnswer = "Delete";
 let activeTerminalListeners = [];
+let saveListeners = [];
 let createdTerminals = [];
 let outputLog = "";
 let errorMessages = [];
 let warningMessages = [];
+let statusBarMessages = [];
+let statusBarItem = { text: "", tooltip: "", command: "", show: () => {}, dispose: () => {} };
+const configOverrides = {};
+const quickPickQueue = [];
+let mockWorkspaceFolders = [{ name: "TestRepo", uri: { fsPath: tmpWs } }];
 
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
@@ -105,20 +111,25 @@ Module._load = function (request, parent, isMain) {
       workspace: {
         getConfiguration: () => ({
           get: (k, d) =>
-            k === "autoSetupEnv"
-              ? false
-              : k === "enableMockDevice"
-                ? true
-                : k === "pythonPath"
-                  ? path.join(rootDir, ".venv", "Scripts", "python.exe")
-                  : d,
+            k in configOverrides
+              ? configOverrides[k]
+              : k === "autoSetupEnv"
+                ? false
+                : k === "enableMockDevice"
+                  ? true
+                  : k === "pythonPath"
+                    ? path.join(rootDir, ".venv", "Scripts", "python.exe")
+                    : d,
           update: async () => {},
         }),
         registerFileSystemProvider: (scheme, provider) => {
           fsProviders[scheme] = provider;
           return { dispose: () => {} };
         },
-        onDidSaveTextDocument: () => ({ dispose: () => {} }),
+        onDidSaveTextDocument: (fn) => {
+          saveListeners.push(fn);
+          return { dispose: () => {} };
+        },
         fs: {
           delete: async (uri) => {
             fs.rmSync(uri.fsPath, { recursive: true, force: true });
@@ -127,7 +138,9 @@ Module._load = function (request, parent, isMain) {
             fs.renameSync(oldUri.fsPath, newUri.fsPath);
           },
         },
-        workspaceFolders: [{ name: "TestRepo", uri: { fsPath: tmpWs } }],
+        get workspaceFolders() {
+          return mockWorkspaceFolders;
+        },
       },
       window: {
         get activeTextEditor() {
@@ -147,8 +160,11 @@ Module._load = function (request, parent, isMain) {
           treeViewOpts = opts;
           return { dispose: () => {} };
         },
-        createStatusBarItem: () => ({ show: () => {}, dispose: () => {} }),
-        setStatusBarMessage: () => ({ dispose: () => {} }),
+        createStatusBarItem: () => statusBarItem,
+        setStatusBarMessage: (msg) => {
+          statusBarMessages.push(msg);
+          return { dispose: () => {} };
+        },
         createTerminal: (opts) => {
           const writes = [];
           opts.pty.onDidWrite((chunk) => writes.push(chunk));
@@ -164,6 +180,16 @@ Module._load = function (request, parent, isMain) {
         },
         showTextDocument: async (uri) => ({ uri }),
         showInputBox: async () => nextInputBoxValue,
+        showQuickPick: async (items) => {
+          const next = quickPickQueue.shift();
+          if (typeof next === "function") {
+            return next(items);
+          }
+          if (typeof next === "number") {
+            return items[next];
+          }
+          return items[0];
+        },
         withProgress: async (_opts, fn) => fn({ report: () => {} }),
         showInformationMessage: async () => undefined,
         showWarningMessage: async (m) => {
@@ -612,6 +638,246 @@ async function run() {
     await commands["espMpremote.disconnectDevice"]();
     console.log("[Flow 10] Background jobs, live REPL globals, interrupt vs softReset OK");
 
+    // Flow 11: Keybindings manifest & Auto-upload on Ctrl+S
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
+    const keybindings = pkgJson.contributes?.keybindings ?? [];
+    const kbRun = keybindings.find((k) => k.command === "espMpremote.runActiveFile");
+    const kbStop = keybindings.find((k) => k.command === "espMpremote.interrupt");
+    assert.equal(kbRun?.key, "f5");
+    assert.ok(kbRun?.when?.includes("!inDebugMode"), "F5 keybinding must guard !inDebugMode");
+    assert.equal(kbStop?.key, "shift+f5");
+    assert.ok(kbStop?.when?.includes("!inDebugMode"), "Shift+F5 keybinding must guard !inDebugMode");
+
+    await commands["espMpremote.connectDevice"](mockDevice);
+    configOverrides.autoUploadOnSave = true;
+
+    const autoDir = path.join(tmpWs, "lib_auto");
+    fs.mkdirSync(autoDir, { recursive: true });
+    const autoFilePath = path.join(autoDir, "sensor.py");
+    fs.writeFileSync(autoFilePath, "VAL = 99\n", "utf-8");
+
+    fs.mkdirSync(path.join(tmpWs, ".vscode"), { recursive: true });
+    const vscodeCfgPath = path.join(tmpWs, ".vscode", "settings.json");
+    fs.writeFileSync(vscodeCfgPath, "{}\n", "utf-8");
+
+    for (const fn of saveListeners) {
+      await fn({
+        uri: { scheme: "file", fsPath: autoFilePath },
+        getText: () => fs.readFileSync(autoFilePath, "utf-8"),
+      });
+      await fn({
+        uri: { scheme: "file", fsPath: vscodeCfgPath },
+        getText: () => fs.readFileSync(vscodeCfgPath, "utf-8"),
+      });
+    }
+
+    fs.writeFileSync(path.join(tmpWs, ".mpyignore"), "*.ignored\n", "utf-8");
+    const ignoredFilePath = path.join(tmpWs, "notes.ignored");
+    fs.writeFileSync(ignoredFilePath, "skip me\n", "utf-8");
+    for (const fn of saveListeners) {
+      await fn({
+        uri: { scheme: "file", fsPath: ignoredFilePath },
+        getText: () => fs.readFileSync(ignoredFilePath, "utf-8"),
+      });
+    }
+    fs.unlinkSync(path.join(tmpWs, ".mpyignore"));
+
+    const uploadedBytes = await fsProviders["mpremote"].readFile({
+      scheme: "mpremote",
+      path: "/lib_auto/sensor.py",
+    });
+    assert.equal(Buffer.from(uploadedBytes).toString("utf-8"), "VAL = 99\n");
+
+    let ignoredExists = true;
+    try {
+      await fsProviders["mpremote"].stat({ scheme: "mpremote", path: "/notes.ignored" });
+    } catch {
+      ignoredExists = false;
+    }
+    assert.equal(ignoredExists, false, ".mpyignore file must not be auto-uploaded");
+
+    let vscodeCfgExists = true;
+    try {
+      await fsProviders["mpremote"].stat({ scheme: "mpremote", path: "/.vscode/settings.json" });
+    } catch {
+      vscodeCfgExists = false;
+    }
+    assert.equal(vscodeCfgExists, false, ".vscode/settings.json must not be auto-uploaded");
+
+    // Board shadow-cache save must not double-upload via AutoUploadManager
+    const mainBoardItem = (await tree.getChildren(boardSection)).find((f) => f.label === "main.py");
+    assert.ok(mainBoardItem, "main.py must exist on mock board");
+    await commands["espMpremote.openDeviceFile"](mainBoardItem);
+    const cacheMainPath = path.join(tmpWs, ".storage", "board-cache", "mock___esp32-mvp", "main.py");
+    assert.ok(fs.existsSync(cacheMainPath), "Board shadow cache file should exist");
+    statusBarMessages.length = 0;
+    for (const fn of saveListeners) {
+      await fn({
+        uri: { scheme: "file", fsPath: cacheMainPath },
+        getText: () => "print('SHADOW_SAVE')\n",
+      });
+    }
+    assert.equal(
+      statusBarMessages.filter((m) => m.includes("Auto-uploaded")).length,
+      0,
+      "AutoUploadManager must ignore board shadow-cache files"
+    );
+
+    // Saving while script is running must NOT interrupt the script
+    const slowAutoFile = path.join(tmpWs, "while_running.py");
+    fs.writeFileSync(slowAutoFile, "print('SHOULD_NOT_STOP')\n", "utf-8");
+    const runBusyPromise = commands["espMpremote.runTreeFile"](
+      (await tree.getChildren(boardSection)).find((f) => f.label === "loop_test.py") ||
+        (await (async () => {
+          await fsProviders["mpremote"].writeFile(
+            { scheme: "mpremote", path: "/loop_busy.py" },
+            new TextEncoder().encode("import time\nwhile True:\n  time.sleep(0.1)\n")
+          );
+          commands["espMpremote.refreshFiles"]();
+          return (await tree.getChildren(boardSection)).find((f) => f.label === "loop_busy.py");
+        })())
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+    statusBarMessages.length = 0;
+    for (const fn of saveListeners) {
+      await fn({
+        uri: { scheme: "file", fsPath: slowAutoFile },
+        getText: () => fs.readFileSync(slowAutoFile, "utf-8"),
+      });
+    }
+    assert.equal(contexts["espMpremote.isScriptRunning"], true, "Auto-upload must not stop running script");
+    assert.ok(
+      statusBarMessages.some((m) => m.includes("auto-upload skipped")),
+      `Expected skip status bar message, got: ${JSON.stringify(statusBarMessages)}`
+    );
+    await commands["espMpremote.interrupt"]();
+    await runBusyPromise;
+
+    delete configOverrides.autoUploadOnSave;
+    await commands["espMpremote.disconnectDevice"]();
+    console.log("[Flow 11] Keybindings & auto-upload on Ctrl+S OK");
+
+    // Flow 12: RAM / Flash telemetry in Status Bar & TreeView + manual refresh
+    await commands["espMpremote.connectDevice"](mockDevice);
+    assert.ok(
+      statusBarItem.text.includes("RAM ") && statusBarItem.text.includes("Flash "),
+      `Expected RAM & Flash in status bar after connect, got: ${statusBarItem.text}`
+    );
+    assert.ok(
+      String(statusBarItem.tooltip).includes("CPU: 240 MHz"),
+      `Expected CPU freq in status bar tooltip, got: ${statusBarItem.tooltip}`
+    );
+    const [boardSectionWithStats] = await tree.getChildren(root[0]);
+    assert.ok(
+      String(boardSectionWithStats.description).includes("RAM ") &&
+        String(boardSectionWithStats.description).includes("Flash "),
+      `Expected RAM & Flash in On Board description, got: ${boardSectionWithStats.description}`
+    );
+
+    statusBarMessages.length = 0;
+    await commands["espMpremote.refreshDeviceStats"]();
+    assert.ok(
+      statusBarMessages.some((m) => m.includes("RAM free") && m.includes("Flash free")),
+      `Expected refreshDeviceStats status message, got: ${JSON.stringify(statusBarMessages)}`
+    );
+
+    await commands["espMpremote.disconnectDevice"]();
+    assert.ok(
+      statusBarItem.text.includes("Disconnected"),
+      `Expected Disconnected status bar after disconnect, got: ${statusBarItem.text}`
+    );
+    console.log("[Flow 12] RAM/Flash telemetry in Status Bar & On Board tree OK");
+
+    // Flow 13: Init MicroPython Project & Snippets validation
+    const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
+    assert.ok(
+      (manifest.categories ?? []).includes("Snippets"),
+      "package.json categories must include 'Snippets'"
+    );
+    const snippetContribs = manifest.contributes?.snippets ?? [];
+    assert.ok(
+      snippetContribs.some(
+        (s) => s.language === "python" && s.path === "./snippets/micropython.json"
+      ),
+      "package.json must contribute ./snippets/micropython.json for python"
+    );
+
+    const snippetsJson = JSON.parse(
+      fs.readFileSync(path.join(rootDir, "snippets", "micropython.json"), "utf-8")
+    );
+    const expectedPrefixes = [
+      "mp-blink",
+      "mp-pin-in",
+      "mp-irq",
+      "mp-timer",
+      "mp-adc",
+      "mp-pwm",
+      "mp-i2c",
+      "mp-spi",
+      "mp-uart",
+      "mp-wifi",
+      "mp-ap",
+      "mp-async",
+      "mp-http",
+      "mp-mqtt",
+      "mp-mem",
+    ];
+    const snippetEntries = Object.values(snippetsJson);
+    assert.equal(snippetEntries.length, expectedPrefixes.length, "Expected 15 MicroPython snippets");
+    for (const prefix of expectedPrefixes) {
+      const entry = snippetEntries.find((s) => s.prefix === prefix);
+      assert.ok(entry, `Missing snippet prefix '${prefix}'`);
+      assert.ok(Array.isArray(entry.body) && entry.body.length > 0, `Snippet '${prefix}' needs body`);
+      assert.ok(typeof entry.description === "string" && entry.description.length > 0);
+    }
+
+    const emptyWs = fs.mkdtempSync(path.join(os.tmpdir(), "esp-init-proj-"));
+    const prevFolders = mockWorkspaceFolders;
+    try {
+      mockWorkspaceFolders = [{ name: "EmptyBoardProj", uri: { fsPath: emptyWs } }];
+      const [, emptyRepoSection] = await tree.getChildren(root[0]);
+      const emptyRepoChildren = await tree.getChildren(emptyRepoSection);
+      assert.equal(emptyRepoChildren.length, 1);
+      assert.equal(emptyRepoChildren[0].label, "Initialize MicroPython Project...");
+      assert.equal(emptyRepoChildren[0].command?.command, "espMpremote.initProject");
+
+      // Scaffold 'blink' template
+      quickPickQueue.push((items) => items.find((i) => i.templateId === "blink"));
+      await commands["espMpremote.initProject"]();
+      assert.ok(fs.existsSync(path.join(emptyWs, "boot.py")), "boot.py must be created");
+      assert.ok(fs.existsSync(path.join(emptyWs, "main.py")), "main.py must be created");
+      assert.ok(fs.existsSync(path.join(emptyWs, ".mpyignore")), ".mpyignore must be created");
+      const blinkMain = fs.readFileSync(path.join(emptyWs, "main.py"), "utf-8");
+      assert.ok(blinkMain.includes("Pin("), "Expected LED blink template in main.py");
+
+      // Re-run with 'Keep Existing main.py' -> preserves custom main.py
+      fs.writeFileSync(path.join(emptyWs, "main.py"), "print('CUSTOM_KEEP')\n", "utf-8");
+      quickPickQueue.push(
+        (items) => items.find((i) => i.templateId === "blank"),
+        (items) => items.find((i) => i.overwrite === false)
+      );
+      await commands["espMpremote.initProject"]();
+      assert.equal(
+        fs.readFileSync(path.join(emptyWs, "main.py"), "utf-8"),
+        "print('CUSTOM_KEEP')\n",
+        "Keep Existing must preserve custom main.py"
+      );
+
+      // Re-run with 'Overwrite main.py' -> replaces main.py with 'blank' template
+      quickPickQueue.push(
+        (items) => items.find((i) => i.templateId === "blank"),
+        (items) => items.find((i) => i.overwrite === true)
+      );
+      await commands["espMpremote.initProject"]();
+      const blankMain = fs.readFileSync(path.join(emptyWs, "main.py"), "utf-8");
+      assert.ok(blankMain.includes("MPyFlow ready on"), "Overwrite must write blank main.py");
+    } finally {
+      mockWorkspaceFolders = prevFolders;
+      fs.rmSync(emptyWs, { recursive: true, force: true });
+    }
+    console.log("[Flow 13] Init MicroPython Project & 15 Snippets validation OK");
+
     // Flow 9: Graceful deactivate (no 'Channel has been closed' errors)
     for (const sub of ctx.subscriptions) {
       sub.dispose();
@@ -620,7 +886,7 @@ async function run() {
     assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
     console.log("[Flow 9] Graceful deactivate with zero errors OK");
 
-    console.log("\nALL 10 USER-FLOW TESTS PASSED.");
+    console.log("\nALL 13 USER-FLOW TESTS PASSED.");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

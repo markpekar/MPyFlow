@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { MpremoteBridge } from "../bridge/MpremoteBridge";
 import { ExecutionController, UartRecoveryCancelledError } from "../execution/ExecutionController";
+import { findContainingWorkspaceFolder } from "../fs/AutoUploadManager";
 import { BoardCacheManager } from "../fs/BoardCacheManager";
 import { MPREMOTE_FS_SCHEME } from "../fs/DeviceFileSystemProvider";
 import { syncBoardToProject, syncProjectToBoard } from "../fs/ProjectSync";
@@ -20,6 +21,7 @@ export interface FileCommandDeps {
   explorerProvider: ExplorerTreeProvider;
   boardCache: BoardCacheManager;
   execution: ExecutionController;
+  onBoardMutated?: () => void;
 }
 
 function isBoardTarget(item?: SectionTreeItem | DeviceFileTreeItem | LocalFileTreeItem): boolean {
@@ -53,28 +55,6 @@ function resolveLocalBaseDir(item?: SectionTreeItem | LocalFileTreeItem): string
     : wsFolder?.uri.fsPath;
 }
 
-function findContainingWorkspaceFolder(fsPath: string): vscode.WorkspaceFolder | undefined {
-  if (typeof vscode.workspace.getWorkspaceFolder === "function") {
-    const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(fsPath));
-    if (folder) {
-      return folder;
-    }
-  }
-  const folders = vscode.workspace.workspaceFolders ?? [];
-  const resolvedFile = path.resolve(fsPath);
-  for (const folder of folders) {
-    const resolvedRoot = path.resolve(folder.uri.fsPath);
-    const rel =
-      process.platform === "win32"
-        ? path.relative(resolvedRoot.toLowerCase(), resolvedFile.toLowerCase())
-        : path.relative(resolvedRoot, resolvedFile);
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      return folder;
-    }
-  }
-  return undefined;
-}
-
 async function pickWorkspaceFolder(
   prompt: string
 ): Promise<vscode.WorkspaceFolder | undefined> {
@@ -97,7 +77,7 @@ async function pickWorkspaceFolder(
 }
 
 export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[] {
-  const { bridge, logger, explorerProvider, boardCache, execution } = deps;
+  const { bridge, logger, explorerProvider, boardCache, execution, onBoardMutated } = deps;
 
   return [
     vscode.commands.registerCommand("espMpremote.refreshFiles", async () => {
@@ -313,6 +293,7 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
           );
           boardCache.removeCachedPath(item.entry.path);
           explorerProvider.refreshBoardFiles();
+          onBoardMutated?.();
         } catch (err) {
           if (err instanceof UartRecoveryCancelledError) {
             return;
@@ -444,6 +425,7 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
         boardCache.removeCachedPath(remotePath);
         const elapsed = Date.now() - start;
         explorerProvider.refreshBoardFiles();
+        onBoardMutated?.();
         vscode.window.showInformationMessage(
           `Uploaded ${remotePath} (${res.bytes} bytes) in ${elapsed} ms`
         );
@@ -504,6 +486,7 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
         const elapsed = Date.now() - start;
         boardCache.clearPortCache();
         explorerProvider.refreshBoardFiles();
+        onBoardMutated?.();
         const summary = `Uploaded ${stats.transferred} file(s), ${stats.skipped} unchanged (${elapsed} ms)`;
         logger.log(`--- ${summary} ---`);
         vscode.window.showInformationMessage(summary);
@@ -644,6 +627,7 @@ export function registerFileCommands(deps: FileCommandDeps): vscode.Disposable[]
 
           boardCache.removeCachedPath(res.target);
           explorerProvider.refreshBoardFiles();
+          onBoardMutated?.();
           logger.log(`--- mip install done (${res.package} -> ${res.target}) ---`);
           vscode.window.showInformationMessage(
             `Installed '${res.package}' to ${bridge.currentPort}:${res.target}`

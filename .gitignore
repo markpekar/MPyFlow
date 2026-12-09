@@ -4,6 +4,10 @@ dist/
 __pycache__/
 *.pyc
 .venv/
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
 .vscode-test/
 .DS_Store
 Thumbs.db

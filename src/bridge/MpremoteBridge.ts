@@ -36,6 +36,16 @@ export interface DeviceInfo {
   isMock: boolean;
 }
 
+export interface DeviceStats {
+  ramFree: number | null;
+  ramAlloc: number | null;
+  ramTotal: number | null;
+  flashTotal: number | null;
+  flashFree: number | null;
+  flashUsed: number | null;
+  freqMhz: number | null;
+}
+
 export interface MipInstallOptions {
   target?: string;
   index?: string;
@@ -303,6 +313,10 @@ export class MpremoteBridge extends EventEmitter {
 
   public getDeviceInfo(): Promise<DeviceInfo> {
     return this.request<DeviceInfo>("device/info");
+  }
+
+  public getDeviceStats(): Promise<DeviceStats> {
+    return this.request<DeviceStats>("device/stats");
   }
 
   public async listDir(path = "/"): Promise<DeviceFileEntry[]> {

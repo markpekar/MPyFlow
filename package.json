@@ -1,11 +1,15 @@
 {
   "name": "mpyflow",
-  "displayName": "MPyFlow",
-  "description": "Fast, native-addon-free MicroPython extension for VS Code (ESP32, RP2040/Pico, STM32, ESP8266) powered by a persistent mpremote sidecar.",
-  "version": "0.1.5",
+  "displayName": "MPyFlow — MicroPython IDE (ESP32, Pico, STM32)",
+  "description": "Zero-setup MicroPython for VS Code & Cursor (ESP32, RP2040/Pico, STM32, ESP8266): run, sync, live REPL, auto-stubs, no COM-port locks. Powered by mpremote.",
+  "version": "0.1.6",
   "publisher": "markpekar",
   "license": "MIT",
-  "icon": "media/icon.jpg",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0f172a",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/markpekar/MPyFlow.git"
@@ -16,12 +20,18 @@
   "homepage": "https://github.com/markpekar/MPyFlow#readme",
   "keywords": [
     "micropython",
-    "mpremote",
     "esp32",
-    "esp8266",
-    "rp2040",
     "pico",
+    "rp2040",
+    "rp2350",
+    "raspberry-pi-pico",
+    "esp32-s3",
+    "esp8266",
     "stm32",
+    "mpremote",
+    "repl",
+    "cursor",
+    "stubs",
     "embedded",
     "iot"
   ],
@@ -30,7 +40,7 @@
   },
   "categories": [
     "Programming Languages",
-    "Debuggers",
+    "Snippets",
     "Other"
   ],
   "activationEvents": [
@@ -238,6 +248,24 @@
         "category": "MPyFlow",
         "title": "USB Drivers & Cable Help — Links for CP210x, CH340, FTDI drivers",
         "icon": "$(question)"
+      },
+      {
+        "command": "espMpremote.refreshDeviceStats",
+        "category": "MPyFlow",
+        "title": "Refresh Board Memory & Flash Stats",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "espMpremote.initProject",
+        "category": "MPyFlow",
+        "title": "Initialize MicroPython Project — Create starter files (boot.py, main.py, .mpyignore) & configure IntelliSense",
+        "icon": "$(rocket)"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "python",
+        "path": "./snippets/micropython.json"
       }
     ],
     "menus": {
@@ -284,6 +312,10 @@
         },
         {
           "command": "espMpremote.interrupt",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.refreshDeviceStats",
           "when": "espMpremote.hasConnectedDevice"
         },
         {
@@ -396,6 +428,11 @@
           "group": "inline@4"
         },
         {
+          "command": "espMpremote.initProject",
+          "when": "view == espMpremote.explorer && viewItem == section-repo",
+          "group": "1_project@1"
+        },
+        {
           "command": "espMpremote.runTreeFile",
           "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == local-file) && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning",
           "group": "inline@1"
@@ -454,6 +491,18 @@
         }
       ]
     },
+    "keybindings": [
+      {
+        "command": "espMpremote.runActiveFile",
+        "key": "f5",
+        "when": "editorTextFocus && editorLangId == python && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning && !inDebugMode"
+      },
+      {
+        "command": "espMpremote.interrupt",
+        "key": "shift+f5",
+        "when": "espMpremote.hasConnectedDevice && espMpremote.isScriptRunning && !inDebugMode"
+      }
+    ],
     "configuration": {
       "title": "MPyFlow",
       "properties": {
@@ -516,6 +565,11 @@
           "type": "boolean",
           "default": true,
           "description": "Soft-reset the MicroPython VM (Ctrl-A -> Ctrl-D, skipping main.py) before running a script so leftover Timer, BLE.irq, or Pin.irq background jobs are cleaned up while keeping the terminal in Friendly REPL afterwards."
+        },
+        "espMpremote.autoUploadOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically upload saved local workspace files (respecting .mpyignore) to the connected MicroPython board on Ctrl+S."
         }
       }
     }

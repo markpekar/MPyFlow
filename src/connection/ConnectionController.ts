@@ -1,22 +1,42 @@
 import * as vscode from "vscode";
-import { DeviceStateEvent, MpremoteBridge } from "../bridge/MpremoteBridge";
+import { DeviceInfo, DeviceStateEvent, DeviceStats, MpremoteBridge } from "../bridge/MpremoteBridge";
 import { ExtensionLogger } from "../utils/ExtensionLogger";
+
+export function formatBytesShort(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  const kb = bytes / 1024;
+  if (kb < 1024) {
+    return kb < 10 ? `${kb.toFixed(1)} KB` : `${Math.round(kb)} KB`;
+  }
+  const mb = kb / 1024;
+  return `${mb.toFixed(1)} MB`;
+}
 
 export interface ConnectionControllerDeps {
   onDisconnected: () => void;
   onReconnected: () => void;
+  onStatsUpdated?: (stats: DeviceStats | null) => void;
 }
 
 /**
  * Manages the VS Code Status Bar item, `espMpremote.hasConnectedDevice` context key,
- * and automatic reconnect scheduling after unexpected serial drops.
+ * device telemetry (RAM/Flash/CPU), and automatic reconnect scheduling after unexpected serial drops.
  */
 export class ConnectionController implements vscode.Disposable {
   private readonly statusBar: vscode.StatusBarItem;
   private reconnectTimer: NodeJS.Timeout | undefined;
   private initialized = false;
+  private deviceInfo: DeviceInfo | null = null;
+  private deviceStats: DeviceStats | null = null;
 
   private readonly onDeviceState = (ev: DeviceStateEvent): void => {
+    if (ev.state === "offline") {
+      this.deviceInfo = null;
+      this.deviceStats = null;
+      this.deps.onStatsUpdated?.(null);
+    }
     this.updateStatusBar();
     if (ev.state === "offline" && ev.unexpected && ev.port) {
       this.scheduleReconnect(ev.port);
@@ -32,6 +52,36 @@ export class ConnectionController implements vscode.Disposable {
   ) {
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     this.statusBar.command = "espMpremote.connectDevice";
+  }
+
+  public get stats(): DeviceStats | null {
+    return this.deviceStats;
+  }
+
+  public setDeviceInfo(info: DeviceInfo | null): void {
+    this.deviceInfo = info;
+    this.updateStatusBar();
+  }
+
+  public setDeviceStats(stats: DeviceStats | null): void {
+    this.deviceStats = stats;
+    this.deps.onStatsUpdated?.(stats);
+    this.updateStatusBar();
+  }
+
+  public async refreshDeviceStats(): Promise<DeviceStats | null> {
+    if (!this.bridge.currentPort || this.bridge.connectionState !== "idle") {
+      return null;
+    }
+    try {
+      const stats = await this.bridge.getDeviceStats();
+      this.setDeviceStats(stats);
+      return stats;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.log(`[stats] Failed to read device telemetry: ${msg}`);
+      return null;
+    }
   }
 
   public initialize(): void {
@@ -68,9 +118,42 @@ export class ConnectionController implements vscode.Disposable {
       this.statusBar.text = `$(sync~spin) MPyFlow: ${port} (busy)`;
       this.statusBar.tooltip = "Running operation on device";
     } else {
-      this.statusBar.text = `$(plug) MPyFlow: ${port}`;
-      this.statusBar.tooltip =
-        "Connected — REPL listening (click to switch device). Use Soft Reset (Ctrl+D) to stop background timers/BLE.";
+      const stats = this.deviceStats;
+      const telemetryParts: string[] = [];
+      if (stats?.ramFree !== null && stats?.ramFree !== undefined) {
+        telemetryParts.push(`RAM ${formatBytesShort(stats.ramFree)}`);
+      }
+      if (stats?.flashFree !== null && stats?.flashFree !== undefined) {
+        telemetryParts.push(`Flash ${formatBytesShort(stats.flashFree)}`);
+      }
+      this.statusBar.text =
+        telemetryParts.length > 0
+          ? `$(plug) MPyFlow: ${port} · ${telemetryParts.join(" · ")}`
+          : `$(plug) MPyFlow: ${port}`;
+
+      const tooltipLines: string[] = [];
+      if (this.deviceInfo) {
+        tooltipLines.push(`${this.deviceInfo.platform} (${this.deviceInfo.version})`);
+      }
+      if (stats) {
+        if (stats.freqMhz !== null) {
+          tooltipLines.push(`CPU: ${stats.freqMhz} MHz`);
+        }
+        if (stats.ramFree !== null && stats.ramTotal !== null) {
+          tooltipLines.push(
+            `RAM free: ${formatBytesShort(stats.ramFree)} / ${formatBytesShort(stats.ramTotal)}`
+          );
+        }
+        if (stats.flashFree !== null && stats.flashTotal !== null) {
+          tooltipLines.push(
+            `Flash free: ${formatBytesShort(stats.flashFree)} / ${formatBytesShort(stats.flashTotal)}`
+          );
+        }
+      }
+      tooltipLines.push(
+        "Connected — REPL listening (click to switch device). Use Soft Reset (Ctrl+D) to stop background timers/BLE."
+      );
+      this.statusBar.tooltip = tooltipLines.join("\n");
     }
   }
 
@@ -104,7 +187,9 @@ export class ConnectionController implements vscode.Disposable {
         .get<number>("baudrate", 115200);
       try {
         await this.bridge.connect(port, baudrate);
-        await this.bridge.getDeviceInfo();
+        const info = await this.bridge.getDeviceInfo();
+        this.setDeviceInfo(info);
+        void this.refreshDeviceStats();
         this.logger.log(`[ext] Reconnected to ${port}`);
         this.deps.onReconnected();
       } catch (err) {

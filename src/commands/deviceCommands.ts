@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { MpremoteBridge } from "../bridge/MpremoteBridge";
-import { ConnectionController } from "../connection/ConnectionController";
+import { ConnectionController, formatBytesShort } from "../connection/ConnectionController";
 import { EnvController } from "../env/EnvController";
 import { ExecutionController } from "../execution/ExecutionController";
 import { BoardCacheManager } from "../fs/BoardCacheManager";
@@ -113,12 +113,14 @@ export function registerDeviceCommands(deps: DeviceCommandDeps): vscode.Disposab
             async () => {
               await bridge.connect(targetPort!, baudrate);
               const info = await bridge.getDeviceInfo();
+              connection.setDeviceInfo(info);
               boardCache.clearPortCache();
               logger.log(
                 `[ext] Connected to ${info.port} (${info.platform}, ${info.version})`
               );
 
               await envController.syncStubsForConnectedPlatform(info.platform);
+              await connection.refreshDeviceStats();
 
               vscode.window.showInformationMessage(
                 `Connected to ${info.port} (${info.platform})`
@@ -197,6 +199,7 @@ export function registerDeviceCommands(deps: DeviceCommandDeps): vscode.Disposab
         }
         await bridge.softReset();
         explorerProvider.refreshBoardFiles();
+        void connection.refreshDeviceStats();
         vscode.window.showInformationMessage(`Soft reset sent to ${bridge.currentPort}.`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -242,6 +245,37 @@ export function registerDeviceCommands(deps: DeviceCommandDeps): vscode.Disposab
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         vscode.window.showErrorMessage(`Interrupt failed: ${msg}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("espMpremote.refreshDeviceStats", async () => {
+      if (!bridge.currentPort) {
+        vscode.window.showWarningMessage("Connect a device first to read memory and flash stats.");
+        return;
+      }
+      if (execution.isRunning) {
+        vscode.window.setStatusBarMessage(
+          "$(warning) Cannot refresh board stats while a script is running",
+          3000
+        );
+        return;
+      }
+      const stats = await connection.refreshDeviceStats();
+      if (stats) {
+        const parts: string[] = [];
+        if (stats.ramFree !== null) {
+          parts.push(`RAM free ${formatBytesShort(stats.ramFree)}`);
+        }
+        if (stats.flashFree !== null) {
+          parts.push(`Flash free ${formatBytesShort(stats.flashFree)}`);
+        }
+        if (stats.freqMhz !== null) {
+          parts.push(`CPU ${stats.freqMhz} MHz`);
+        }
+        vscode.window.setStatusBarMessage(
+          `$(pulse) ${bridge.currentPort}: ${parts.join(" · ") || "Telemetry updated"}`,
+          4000
+        );
       }
     }),
   ];

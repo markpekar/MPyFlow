@@ -548,6 +548,23 @@ class MockTransport:
             "isMock": True,
         }
 
+    def stats(self) -> Dict[str, Any]:
+        flash_used = sum(len(v) for v in self._files.values())
+        flash_total = 2 * 1024 * 1024
+        flash_free = max(0, flash_total - flash_used)
+        ram_total = 327680
+        ram_alloc = 48128
+        ram_free = ram_total - ram_alloc
+        return {
+            "ramFree": ram_free,
+            "ramAlloc": ram_alloc,
+            "ramTotal": ram_total,
+            "flashTotal": flash_total,
+            "flashFree": flash_free,
+            "flashUsed": flash_used,
+            "freqMhz": 240,
+        }
+
     def mip_install(
         self,
         package: str,
@@ -966,27 +983,67 @@ class RealSerialSession:
             return ser.read(n)
         return b""
 
-    def info(self) -> Dict[str, Any]:
-        out, _ = self.exec_code(
-            "import sys, json; "
-            "print(json.dumps({'platform': sys.platform, 'version': sys.version}))"
-        )
-        parsed: Dict[str, Any] = {}
+    def _parse_last_json_dict(self, out: str) -> Dict[str, Any]:
         for line in reversed(out.splitlines()):
             s = line.strip()
             if s.startswith("{") and s.endswith("}"):
                 try:
                     candidate = json.loads(s)
                     if isinstance(candidate, dict):
-                        parsed = candidate
-                        break
+                        return candidate
                 except Exception:
                     continue
+        return {}
+
+    def info(self) -> Dict[str, Any]:
+        out, _ = self.exec_code(
+            "import sys, json; "
+            "print(json.dumps({'platform': sys.platform, 'version': sys.version}))"
+        )
+        parsed = self._parse_last_json_dict(out)
         return {
             "port": self.port,
             "platform": parsed.get("platform", "micropython"),
             "version": parsed.get("version", "unknown"),
             "isMock": False,
+        }
+
+    def stats(self) -> Dict[str, Any]:
+        code = (
+            "import gc, json, os\n"
+            "gc.collect()\n"
+            "rf = gc.mem_free()\n"
+            "ra = gc.mem_alloc()\n"
+            "rt = rf + ra\n"
+            "ft = ff = fu = None\n"
+            "try:\n"
+            "    sv = os.statvfs('/')\n"
+            "    ft = sv[0] * sv[2]\n"
+            "    ff = sv[0] * sv[3]\n"
+            "    fu = ft - ff\n"
+            "except Exception:\n"
+            "    pass\n"
+            "fm = None\n"
+            "try:\n"
+            "    import machine\n"
+            "    f = machine.freq()\n"
+            "    if isinstance(f, (tuple, list)):\n"
+            "        f = f[0]\n"
+            "    fm = int(f // 1000000)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "print(json.dumps({'ramFree': rf, 'ramAlloc': ra, 'ramTotal': rt, 'flashTotal': ft, 'flashFree': ff, 'flashUsed': fu, 'freqMhz': fm}))\n"
+        )
+        out, _ = self.exec_code(code)
+        parsed = self._parse_last_json_dict(out)
+        return {
+            "ramFree": parsed.get("ramFree"),
+            "ramAlloc": parsed.get("ramAlloc"),
+            "ramTotal": parsed.get("ramTotal"),
+            "flashTotal": parsed.get("flashTotal"),
+            "flashFree": parsed.get("flashFree"),
+            "flashUsed": parsed.get("flashUsed"),
+            "freqMhz": parsed.get("freqMhz"),
         }
 
     def mip_install(
@@ -1243,6 +1300,8 @@ def dispatch_request(req: Dict[str, Any]) -> None:
             sess = require_session()
             if method == "device/info":
                 result = sess.info()
+            elif method == "device/stats":
+                result = sess.stats()
             elif method == "device/softReset":
                 skip_main = bool(params.get("skipMain", False))
                 sess.soft_reset(skip_main=skip_main)

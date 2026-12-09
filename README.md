@@ -1,15 +1,18 @@
 <div align="center">
 
-<img src="media/icon.jpg" alt="MPyFlow Icon" width="96" height="96" />
+<img src="media/icon.png" alt="MPyFlow Icon" width="96" height="96" />
 
 # MPyFlow
 
 **Plug in any MicroPython board and start coding in seconds.**  
-Zero manual Python setup · Smart board-aware autocomplete · Live interactive terminal · Drag-and-drop file manager
+Zero manual Python setup · Smart board-aware autocomplete · Live interactive terminal · Drag-and-drop file manager  
+Works in **VS Code**, **Cursor**, **Windsurf**, and **VSCodium** (via VS Code Marketplace & Open VSX).
 
+[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/markpekar.mpyflow?label=VS%20Code%20Marketplace&color=007ACC)](https://marketplace.visualstudio.com/items?itemName=markpekar.mpyflow)
+[![Open VSX](https://img.shields.io/open-vsx/dt/markpekar/mpyflow?label=Open%20VSX&color=a855f7)](https://open-vsx.org/extension/markpekar/mpyflow)
+[![GitHub Stars](https://img.shields.io/github/stars/markpekar/MPyFlow?style=flat&color=f59e0b)](https://github.com/markpekar/MPyFlow)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3fb950.svg)](./LICENSE)
-[![VS Code](https://img.shields.io/badge/VS%20Code-1.85%2B-007ACC.svg)](https://code.visualstudio.com/)
-[![Boards](https://img.shields.io/badge/Boards-ESP32%20%7C%20RP2040%20%7C%20STM32%20%7C%20ESP8266%20%7C%20SAMD-f59e0b.svg)](#supported-boards)
+[![Boards](https://img.shields.io/badge/Boards-ESP32%20%7C%20RP2040%2FRP2350%20%7C%20STM32%20%7C%20ESP8266%20%7C%20SAMD-f59e0b.svg)](#supported-boards)
 
 <br />
 
@@ -29,11 +32,25 @@ Zero manual Python setup · Smart board-aware autocomplete · Live interactive t
 
 ---
 
+## How MPyFlow Compares
+
+| Feature | MPyFlow | Pymakr | MicroPico | Thonny |
+| :--- | :---: | :---: | :---: | :---: |
+| **Supported boards** | All `mpremote` boards | ESP / Pycom | RP2040 / Pico only | All MicroPython |
+| **Zero Python setup** (auto `.venv` + `uv`) | ✅ | ❌ | ❌ | Bundled |
+| **No native serialport addons** (safe on updates) | ✅ | ❌ | ❌ | ✅ |
+| **Single connection / no COM-port locks** | ✅ | ⚠️ | ✅ | ✅ |
+| **Board-aware Pylance / Pyright stubs** | ✅ Auto | ❌ | ✅ Pico only | Basic |
+| **Built-in `mip` package install over USB** | ✅ | ❌ | ❌ | ✅ |
+| **Full IDE** (VS Code, Cursor, Windsurf, VSCodium) | ✅ | ⚠️ VS Code only | ⚠️ VS Code only | ❌ Standalone |
+
+---
+
 ## Quick Start
 
-1. **Connect your board** via a USB data cable.
+1. **Connect your board** via a USB data cable (or start from an empty folder with **Initialize MicroPython Project...** in **Repository**).
 2. Open the **MPyFlow** icon in the VS Code Activity Bar and click your board under **Devices**.
-3. Click the green **▶** next to any `.py` file to run it immediately — or drag files/folders between **Repository** and **On Board**.
+3. Press **`F5`** (or click the green **▶**) next to any `.py` file to run it immediately — or drag files/folders between **Repository** and **On Board**.
 
 ---
 
@@ -43,6 +60,8 @@ Zero manual Python setup · Smart board-aware autocomplete · Live interactive t
 Everything lives in one clean sidebar:
 - **Project → On Board**: Browse files and folders on your microcontroller. Click any file to open it directly (`mpremote:///...`) and press **`Ctrl+S`** to save straight back to flash.
 - **Project → Repository**: Manage your local workspace files (supports single-root and multi-root workspaces) with **New File**, **New Folder**, **Rename**, and **Delete**.
+- **Project Starter Templates**: Run **`MPyFlow: Initialize MicroPython Project`** (or click **Initialize MicroPython Project...** in an empty **Repository**) to scaffold `boot.py`, `main.py`, and `.mpyignore` from 5 templates (**Blank Project**, **LED Blink**, **Wi-Fi Station**, **I2C Bus Scanner**, **Asyncio Tasks**) with automatic Pylance configuration.
+- **Auto-upload on `Ctrl+S`**: Enable `espMpremote.autoUploadOnSave` to automatically push saved local workspace files to the connected board (respecting `.mpyignore`, without interrupting a running script).
 - **Bidirectional Drag & Drop**: Drag single files, multi-selections, or entire folders from **Repository** (or VS Code Explorer) onto **On Board** to upload — or drag from **On Board** back to **Repository** to download.
 - **Project Sync (`.mpyignore`)**: Sync only changed files between your workspace and the board while skipping ignored paths.
 
@@ -54,10 +73,13 @@ Everything lives in one clean sidebar:
   - **Green ▶** — Run file on board.
   - **Red ■** (with green `● running` highlight) — Stop the active script (`Ctrl+C`).
   - **Amber ⏭** — Stop the currently running script and immediately launch another file.
+- **Keyboard shortcuts**: Press **`F5`** while editing a Python file to run it on the connected board, and **`Shift+F5`** to stop execution (guarded by `!inDebugMode` so standard Python debugging is never hijacked).
 - **Instant REPL access**: Click **Open REPL (`>_`)** anytime to stop any running task and drop straight into `>>> `.
 
-### Built-in `mip` Package Manager & Board Controls
-- **Install libraries over USB**: Click the package icon on **On Board** (or run `MicroPython: Install Package (mip)`) to install packages from `micropython-lib` or GitHub (e.g. `umqtt.simple`, `ssd1306`, `github:user/repo/package.json`) directly into `/lib` — no Wi-Fi required on the board.
+### Board Telemetry, Snippets, `mip` & Controls
+- **Live RAM, Flash & CPU Telemetry**: View free RAM and free Flash directly in the VS Code Status Bar and **On Board** section (with CPU MHz and totals on hover), updated safely when the board is idle or via **`MPyFlow: Refresh Board Memory & Flash Stats`**.
+- **15 MicroPython Snippets**: Type `mp-` in any Python file for ready-to-use snippets (`mp-blink`, `mp-pin-in`, `mp-irq`, `mp-timer`, `mp-adc`, `mp-pwm`, `mp-i2c`, `mp-spi`, `mp-uart`, `mp-wifi`, `mp-ap`, `mp-async`, `mp-http`, `mp-mqtt`, `mp-mem`).
+- **Install libraries over USB (`mip`)**: Click the package icon on **On Board** (or run `MPyFlow: Install Package (mip)`) to install packages from `micropython-lib` or GitHub (e.g. `umqtt.simple`, `ssd1306`, `github:user/repo/package.json`) directly into `/lib` — no Wi-Fi required on the board.
 - **Soft Reset (`Ctrl+D`) & Hard Reset (`machine.reset()`)** right from the sidebar header.
 
 ---
@@ -103,6 +125,7 @@ MPyFlow works with any microcontroller supported by `mpremote` and automatically
 | `espMpremote.baudrate` | `115200` | Default serial baudrate. |
 | `espMpremote.reconnectTimeoutMs` | `5000` | Delay before auto-reconnecting after an unexpected USB disconnect (`0` to disable). |
 | `espMpremote.softResetBeforeRun` | `true` | Soft-reset VM before starting a new script run (cleans up leftover `Timer`/`BLE.irq`/`Pin.irq` jobs while keeping Friendly REPL open afterwards). |
+| `espMpremote.autoUploadOnSave` | `false` | Automatically upload saved local workspace files (respecting `.mpyignore`) to the connected board on `Ctrl+S`. |
 | `espMpremote.enableMockDevice` | `false` | Show virtual `mock://esp32-mvp` simulator for testing without hardware. |
 
 </details>
@@ -116,13 +139,15 @@ VS Code Extension (TypeScript)
   ├── IntelliSenseConfigurator (.vscode/settings.json for Pylance / Pyright)
   ├── MpremoteBridge (NDJSON / JSON-RPC 2.0 over stdio)
   ├── DeviceFileSystemProvider (mpremote:/// virtual filesystem)
+  ├── AutoUploadManager (optional Ctrl+S workspace auto-upload respecting .mpyignore)
   ├── ProjectSync (incremental sync + .mpyignore)
   ├── ReplTerminal (native vscode.Pseudoterminal — REPL + live script stdin/stdout)
-  └── ExplorerTreeProvider (Project -> On Board / Repository + Devices, bidirectional DnD)
+  ├── ExplorerTreeProvider (Project -> On Board / Repository + Devices, bidirectional DnD)
+  └── MicroPython Snippets (snippets/micropython.json) & Starter Templates
           │
           ▼  stdio (NDJSON)
 Python Sidecar (python/bridge.py)
-  ├── RealSerialSession (mpremote.transport_serial.SerialTransport + mpremote.mip)
+  ├── RealSerialSession (mpremote.transport_serial.SerialTransport + mpremote.mip + device/stats)
   └── MockTransport (optional mock://esp32-mvp simulator)
 ```
 
@@ -131,7 +156,7 @@ Python Sidecar (python/bridge.py)
 npm install
 npm run compile
 
-# Run all automated tests (bridge + local venv/stubs + 8 user-flow tests)
+# Run all automated tests (bridge + local venv/stubs + 13 user-flow tests)
 npm test
 
 # Run live hardware test suite on a connected board

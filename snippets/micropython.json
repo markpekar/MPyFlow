@@ -1,0 +1,202 @@
+{
+  "MicroPython LED Blink": {
+    "prefix": "mp-blink",
+    "description": "Blink an onboard LED using machine.Pin and time.sleep_ms",
+    "body": [
+      "from machine import Pin",
+      "import time",
+      "",
+      "led = Pin(${1:2}, Pin.OUT)",
+      "",
+      "while True:",
+      "    led.value(not led.value())",
+      "    time.sleep_ms(${2:500})$0"
+    ]
+  },
+  "MicroPython Pin Input (Pull-Up)": {
+    "prefix": "mp-pin-in",
+    "description": "Configure a digital input pin with internal pull-up resistor",
+    "body": [
+      "from machine import Pin",
+      "",
+      "${1:button} = Pin(${2:0}, Pin.IN, Pin.PULL_UP)",
+      "print(\"Button state:\", ${1:button}.value())$0"
+    ]
+  },
+  "MicroPython Pin IRQ Handler": {
+    "prefix": "mp-irq",
+    "description": "Attach a falling/rising edge hardware interrupt handler to a Pin",
+    "body": [
+      "from machine import Pin",
+      "",
+      "def ${1:on_irq}(pin):",
+      "    print(\"IRQ triggered on\", pin)",
+      "",
+      "${2:btn} = Pin(${3:0}, Pin.IN, Pin.PULL_UP)",
+      "${2:btn}.irq(trigger=Pin.IRQ_FALLING, handler=${1:on_irq})$0"
+    ]
+  },
+  "MicroPython Periodic Timer": {
+    "prefix": "mp-timer",
+    "description": "Create a periodic hardware Timer callback",
+    "body": [
+      "from machine import Timer",
+      "",
+      "def ${1:on_tick}(t):",
+      "    print(\"tick\")",
+      "",
+      "timer = Timer(${2:0})",
+      "timer.init(period=${3:1000}, mode=Timer.PERIODIC, callback=${1:on_tick})$0"
+    ]
+  },
+  "MicroPython ADC Read": {
+    "prefix": "mp-adc",
+    "description": "Read analog voltage using machine.ADC.read_u16()",
+    "body": [
+      "from machine import ADC, Pin",
+      "",
+      "adc = ADC(Pin(${1:34}))",
+      "raw = adc.read_u16()",
+      "voltage = raw * 3.3 / 65535",
+      "print(\"ADC:\", raw, \"V:\", round(voltage, 3))$0"
+    ]
+  },
+  "MicroPython PWM Output": {
+    "prefix": "mp-pwm",
+    "description": "Configure PWM frequency and 16-bit duty cycle on a Pin",
+    "body": [
+      "from machine import Pin, PWM",
+      "",
+      "pwm = PWM(Pin(${1:2}), freq=${2:1000}, duty_u16=${3:32768})$0"
+    ]
+  },
+  "MicroPython I2C Bus & Scan": {
+    "prefix": "mp-i2c",
+    "description": "Initialize I2C bus and scan for connected device addresses",
+    "body": [
+      "from machine import I2C, Pin",
+      "",
+      "i2c = I2C(${1:0}, scl=Pin(${2:22}), sda=Pin(${3:21}), freq=${4:400000})",
+      "devices = i2c.scan()",
+      "print(\"I2C devices:\", [hex(addr) for addr in devices])$0"
+    ]
+  },
+  "MicroPython SPI Bus": {
+    "prefix": "mp-spi",
+    "description": "Initialize hardware SPI bus",
+    "body": [
+      "from machine import Pin, SPI",
+      "",
+      "spi = SPI(${1:1}, baudrate=${2:1000000}, sck=Pin(${3:18}), mosi=Pin(${4:23}), miso=Pin(${5:19}))",
+      "cs = Pin(${6:5}, Pin.OUT, value=1)$0"
+    ]
+  },
+  "MicroPython UART Serial": {
+    "prefix": "mp-uart",
+    "description": "Initialize UART serial interface",
+    "body": [
+      "from machine import Pin, UART",
+      "",
+      "uart = UART(${1:1}, baudrate=${2:115200}, tx=Pin(${3:17}), rx=Pin(${4:16}))",
+      "uart.write(b\"${5:hello}\\r\\n\")$0"
+    ]
+  },
+  "MicroPython Wi-Fi Station Connect": {
+    "prefix": "mp-wifi",
+    "description": "Connect to a Wi-Fi network in Station mode with timeout",
+    "body": [
+      "import network",
+      "import time",
+      "",
+      "wlan = network.WLAN(network.STA_IF)",
+      "wlan.active(True)",
+      "if not wlan.isconnected():",
+      "    wlan.connect(\"${1:SSID}\", \"${2:PASSWORD}\")",
+      "    deadline = time.ticks_add(time.ticks_ms(), ${3:10000})",
+      "    while not wlan.isconnected() and time.ticks_diff(deadline, time.ticks_ms()) > 0:",
+      "        time.sleep_ms(200)",
+      "print(\"Wi-Fi config:\", wlan.ifconfig())$0"
+    ]
+  },
+  "MicroPython Wi-Fi Access Point": {
+    "prefix": "mp-ap",
+    "description": "Start a local Wi-Fi Access Point (AP_IF)",
+    "body": [
+      "import network",
+      "",
+      "ap = network.WLAN(network.AP_IF)",
+      "ap.active(True)",
+      "ap.config(essid=\"${1:MPyFlow-AP}\", password=\"${2:12345678}\", authmode=network.AUTH_WPA_WPA2_PSK)",
+      "print(\"AP config:\", ap.ifconfig())$0"
+    ]
+  },
+  "MicroPython Asyncio Task Loop": {
+    "prefix": "mp-async",
+    "description": "Concurrent asyncio / uasyncio task loop",
+    "body": [
+      "try:",
+      "    import asyncio",
+      "except ImportError:",
+      "    import uasyncio as asyncio",
+      "",
+      "async def ${1:worker}(name, interval_ms):",
+      "    while True:",
+      "        print(\"task:\", name)",
+      "        await asyncio.sleep_ms(interval_ms)",
+      "",
+      "async def main():",
+      "    await asyncio.gather(",
+      "        ${1:worker}(\"A\", ${2:500}),",
+      "        ${1:worker}(\"B\", ${3:1000}),",
+      "    )",
+      "",
+      "asyncio.run(main())$0"
+    ]
+  },
+  "MicroPython HTTP GET (urequests)": {
+    "prefix": "mp-http",
+    "description": "Perform an HTTP GET request using urequests/requests",
+    "body": [
+      "try:",
+      "    import requests",
+      "except ImportError:",
+      "    import urequests as requests",
+      "",
+      "resp = requests.get(\"${1:https://httpbin.org/get}\")",
+      "try:",
+      "    print(\"Status:\", resp.status_code)",
+      "    print(resp.text)",
+      "finally:",
+      "    resp.close()$0"
+    ]
+  },
+  "MicroPython MQTT Client (umqtt.simple)": {
+    "prefix": "mp-mqtt",
+    "description": "Connect and publish via umqtt.simple",
+    "body": [
+      "from umqtt.simple import MQTTClient",
+      "",
+      "client = MQTTClient(\"${1:mpy-node}\", \"${2:broker.hivemq.com}\")",
+      "client.connect()",
+      "client.publish(b\"${3:mpyflow/test}\", b\"${4:hello}\")",
+      "client.disconnect()$0"
+    ]
+  },
+  "MicroPython Memory & Flash Stats": {
+    "prefix": "mp-mem",
+    "description": "Run garbage collection and print free RAM and Flash space",
+    "body": [
+      "import gc",
+      "import os",
+      "",
+      "gc.collect()",
+      "ram_free = gc.mem_free()",
+      "ram_alloc = gc.mem_alloc()",
+      "sv = os.statvfs(\"/\")",
+      "flash_free = sv[0] * sv[3]",
+      "flash_total = sv[0] * sv[2]",
+      "print(\"RAM free:\", ram_free, \"/\", ram_free + ram_alloc, \"bytes\")",
+      "print(\"Flash free:\", flash_free, \"/\", flash_total, \"bytes\")$0"
+    ]
+  }
+}

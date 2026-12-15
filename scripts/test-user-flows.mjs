@@ -20,6 +20,16 @@ process.on("unhandledRejection", (e) => {
   process.exit(1);
 });
 
+async function waitFor(predicate, timeoutMs = 2000, intervalMs = 15) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "esp-user-flows-"));
 fs.writeFileSync(path.join(tmpWs, "local_hello.py"), "print('LOCAL_OK')\n", "utf-8");
 
@@ -412,7 +422,7 @@ async function run() {
     const quickB = boardFiles4.find((f) => f.label === "quick_b.py");
 
     const runLoopPromise = commands["espMpremote.runTreeFile"](loopA);
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(() => contexts["espMpremote.isScriptRunning"] === true);
     assert.equal(contexts["espMpremote.isScriptRunning"], true, "Loop A should be running");
     const duringRun = await tree.getChildren(boardSection);
     const runningItem = duringRun.find((f) => f.label === "loop_a.py");
@@ -439,7 +449,7 @@ async function run() {
     const askName = boardFiles5.find((f) => f.label === "ask_name.py");
 
     const runInputPromise = commands["espMpremote.runTreeFile"](askName);
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(() => contexts["espMpremote.isScriptRunning"] === true && createdTerminals.length >= 1);
     assert.equal(contexts["espMpremote.isScriptRunning"], true);
     assert.ok(createdTerminals.length >= 1, "Terminal should open on script run");
     createdTerminals[0].pty.handleInput("ESP32S3\r");
@@ -452,7 +462,7 @@ async function run() {
 
     // Open REPL button stops a running infinite loop
     const runLoop2 = commands["espMpremote.runTreeFile"](loopA);
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(() => contexts["espMpremote.isScriptRunning"] === true);
     assert.equal(contexts["espMpremote.isScriptRunning"], true);
     await commands["espMpremote.openRepl"]();
     await runLoop2;
@@ -460,7 +470,7 @@ async function run() {
 
     // Ctrl+C typed directly into terminal stops a running infinite loop
     const runLoop3 = commands["espMpremote.runTreeFile"](loopA);
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(() => contexts["espMpremote.isScriptRunning"] === true);
     assert.equal(contexts["espMpremote.isScriptRunning"], true);
     createdTerminals[0].pty.handleInput("\x03");
     await runLoop3;
@@ -642,7 +652,7 @@ async function run() {
     assert.ok(postRunText.includes(">>> "), `Missing >>> prompt after Done: ${postRunText}`);
 
     // Wait while Idle for first async background print
-    await new Promise((r) => setTimeout(r, 220));
+    await waitFor(() => term.writes.join("").includes("[BG] tick 1"));
     assert.ok(
       term.writes.join("").includes("[BG] tick 1"),
       `Expected [BG] tick 1 while Idle in terminal, got: ${JSON.stringify(term.writes.join(""))}`
@@ -651,7 +661,7 @@ async function run() {
     // Interactive REPL eval against live script globals while Idle
     const replStartIdx = term.writes.length;
     term.pty.handleInput("bg_val + 1\r");
-    await new Promise((r) => setTimeout(r, 100));
+    await waitFor(() => term.writes.slice(replStartIdx).join("").includes("778"));
     const replEvalText = term.writes.slice(replStartIdx).join("");
     assert.ok(
       replEvalText.includes("778"),
@@ -660,7 +670,7 @@ async function run() {
 
     // Ctrl+C interrupt does NOT kill background job
     await commands["espMpremote.interrupt"]();
-    await new Promise((r) => setTimeout(r, 250));
+    await waitFor(() => term.writes.join("").includes("[BG] tick 2"));
     assert.ok(
       term.writes.join("").includes("[BG] tick 2"),
       `Expected [BG] tick 2 to survive interrupt(), got: ${JSON.stringify(term.writes.join(""))}`
@@ -814,7 +824,7 @@ async function run() {
           return (await tree.getChildren(boardSection)).find((f) => f.label === "loop_busy.py");
         })())
     );
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(() => contexts["espMpremote.isScriptRunning"] === true);
     assert.equal(contexts["espMpremote.isScriptRunning"], true);
     statusBarMessages.length = 0;
     for (const fn of saveListeners) {
@@ -850,7 +860,7 @@ async function run() {
     ];
     activeTerm.writes.length = 0;
     activeTerm.pty.handleInput("\x1b[15~");
-    await new Promise((r) => setTimeout(r, 200));
+    await waitFor(() => activeTerm.writes.join("").includes("TERMINAL_F5_RUN_OK"));
     visibleEditors = [];
     assert.ok(
       activeTerm.writes.join("").includes("TERMINAL_F5_RUN_OK"),
@@ -988,7 +998,7 @@ async function run() {
     const plotterWebview = createdWebviews[0];
     assert.ok(plotterWebview.webview.html.includes("plotCanvas"), "Expected plotCanvas in webview HTML");
     plotterWebview._receive({ type: "ready" });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => plotterWebview.postedMessages.some((m) => m.type === "init"));
     assert.ok(
       plotterWebview.postedMessages.some((m) => m.type === "init"),
       "Expected init message on ready"
@@ -1008,7 +1018,15 @@ async function run() {
     );
     assert.ok(plotBoardItem, "plotter_test.py should exist on mock board");
     await commands["espMpremote.runTreeFile"](plotBoardItem);
-    await new Promise((r) => setTimeout(r, 180));
+    await waitFor(() => {
+      const samples = plotterWebview.postedMessages
+        .filter((m) => m.type === "samples")
+        .flatMap((m) => m.samples || []);
+      return (
+        samples.some((s) => s.values?.sin === 0.5 && s.values?.cos === 0.866) &&
+        samples.some((s) => s.values?.bg === 42.5)
+      );
+    });
 
     const sampleMsgs = plotterWebview.postedMessages.filter((m) => m.type === "samples");
     const allSamples = sampleMsgs.flatMap((m) => m.samples || []);
@@ -1023,7 +1041,7 @@ async function run() {
 
     // Pause stops incoming samples
     plotterWebview._receive({ type: "togglePause" });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => plotterWebview.postedMessages.some((m) => m.type === "pauseState" && m.paused === true));
     assert.ok(
       plotterWebview.postedMessages.some((m) => m.type === "pauseState" && m.paused === true),
       "Expected pauseState true"
@@ -1031,21 +1049,21 @@ async function run() {
 
     // Copy demo script
     plotterWebview._receive({ type: "copyDemo" });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => clipboardText.includes("math.sin"));
     assert.ok(clipboardText.includes("math.sin"), "Expected demo script copied to clipboard");
 
     // Export CSV
     const csvOutPath = path.join(tmpWs, "plotter-export.csv");
     nextSaveDialogUri = { fsPath: csvOutPath, scheme: "file" };
     plotterWebview._receive({ type: "exportCsv" });
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => fs.existsSync(csvOutPath));
     assert.ok(fs.existsSync(csvOutPath), "Expected CSV export file to be written");
     const csvBody = fs.readFileSync(csvOutPath, "utf-8");
     assert.ok(csvBody.includes("sin,cos,bg") && csvBody.includes("42.5"), `Unexpected CSV: ${csvBody}`);
 
     // Clear resets buffer
     plotterWebview._receive({ type: "clear" });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => plotterWebview.postedMessages.some((m) => m.type === "cleared"));
     assert.ok(
       plotterWebview.postedMessages.some((m) => m.type === "cleared"),
       "Expected cleared message"

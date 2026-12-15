@@ -10,6 +10,16 @@ const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
+async function waitFor(predicate, timeoutMs = 2000, intervalMs = 15) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 const { MpremoteBridge } = require(path.join(rootDir, "dist", "bridge", "MpremoteBridge.js"));
 const { getVenvPythonPath } = require(path.join(rootDir, "dist", "env", "EnvironmentManager.js"));
 const {
@@ -107,7 +117,7 @@ async function main() {
   // 7. Interactive REPL roundtrip
   replChunks.length = 0;
   bridge.writeRepl("100 + 23\r");
-  await new Promise((r) => setTimeout(r, 80));
+  await waitFor(() => replChunks.join("").includes("123"));
   const replOut = replChunks.join("");
   console.log("[8] REPL roundtrip output:", JSON.stringify(replOut));
   assert.ok(replOut.includes("123"), `Expected '123' in REPL output, got: ${replOut}`);
@@ -216,7 +226,7 @@ async function main() {
   assert.ok(states.includes("busy") && states.includes("idle"), `Expected busy/idle transitions, got: ${states}`);
   replChunks.length = 0;
   bridge.writeRepl("x_bg\r");
-  await new Promise((r) => setTimeout(r, 80));
+  await waitFor(() => replChunks.join("").includes("123"));
   assert.ok(
     replChunks.join("").includes("123"),
     `Expected x_bg=123 in REPL after softReset=false, got: ${JSON.stringify(replChunks.join(""))}`
@@ -229,7 +239,7 @@ async function main() {
   // Background print continues arriving via replData after execCode finishes
   replChunks.length = 0;
   await bridge.execCode("_mock_bg_print(0.08, '[BG_BRIDGE] tick\\r\\n')", 0, true);
-  await new Promise((r) => setTimeout(r, 180));
+  await waitFor(() => replChunks.join("").includes("[BG_BRIDGE] tick"));
   assert.ok(
     replChunks.join("").includes("[BG_BRIDGE] tick"),
     `Expected async replData after execCode finished, got: ${JSON.stringify(replChunks.join(""))}`
@@ -239,7 +249,7 @@ async function main() {
   replChunks.length = 0;
   await bridge.execCode("_mock_bg_print(0.12, '[BG_ALIVE]\\r\\n')", 0, true);
   await bridge.interrupt();
-  await new Promise((r) => setTimeout(r, 220));
+  await waitFor(() => replChunks.join("").includes("[BG_ALIVE]"));
   assert.ok(
     replChunks.join("").includes("[BG_ALIVE]"),
     `Expected background timer to survive interrupt(), got: ${JSON.stringify(replChunks.join(""))}`

@@ -32,6 +32,11 @@ export interface ExecutionControllerDeps {
   onRunStarted?: () => void;
 }
 
+export interface ExternalExecutionHooks {
+  isRunning: () => boolean;
+  stop: () => Promise<void>;
+}
+
 /**
  * Coordinates script execution, REPL terminal lifecycle, stop confirmations,
  * and serial disconnect recovery UX.
@@ -41,6 +46,7 @@ export class ExecutionController {
   private replPty: ReplTerminal | undefined;
   private activeExecPromise: Promise<void> | null = null;
   private startingRun = false;
+  private externalHooks?: ExternalExecutionHooks;
 
   constructor(
     private readonly bridge: MpremoteBridge,
@@ -48,8 +54,16 @@ export class ExecutionController {
     private readonly deps: ExecutionControllerDeps
   ) {}
 
-  public get isRunning(): boolean {
+  public setExternalExecutionHooks(hooks: ExternalExecutionHooks): void {
+    this.externalHooks = hooks;
+  }
+
+  public get isLocalRunning(): boolean {
     return Boolean(this.activeExecPromise);
+  }
+
+  public get isRunning(): boolean {
+    return Boolean(this.activeExecPromise) || Boolean(this.externalHooks?.isRunning());
   }
 
   public setScriptRunning(running: boolean, fileKey: string | null = null): void {
@@ -87,7 +101,7 @@ export class ExecutionController {
     actionDescription: string,
     confirmLabel = "Stop & Continue"
   ): Promise<boolean> {
-    if (!this.activeExecPromise) {
+    if (!this.isRunning) {
       return true;
     }
     const choice = await vscode.window.showWarningMessage(
@@ -102,7 +116,7 @@ export class ExecutionController {
     return true;
   }
 
-  public async stopRunningTaskIfAny(): Promise<void> {
+  public async stopLocalRunningTaskIfAny(): Promise<void> {
     if (!this.bridge.currentPort) {
       return;
     }
@@ -122,6 +136,15 @@ export class ExecutionController {
         this.activeExecPromise = null;
         this.setScriptRunning(false);
       }
+    }
+  }
+
+  public async stopRunningTaskIfAny(): Promise<void> {
+    await this.stopLocalRunningTaskIfAny();
+    if (this.bridge.currentPort && this.externalHooks?.isRunning()) {
+      this.logger.log("[ext] Stopping active MCP script before starting new task...");
+      await this.externalHooks.stop();
+      this.setScriptRunning(false);
     }
   }
 

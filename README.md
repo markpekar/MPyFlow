@@ -5,8 +5,8 @@
 # MPyFlow
 
 **Plug in any MicroPython board and start coding in seconds.**  
-Zero manual Python setup · Smart board-aware autocomplete · Live REPL & Serial Plotter · 1-Click Firmware Flasher · Drag-and-drop file manager  
-Works in **VS Code**, **Cursor**, **Windsurf**, and **VSCodium** (via VS Code Marketplace & Open VSX).
+Zero manual Python setup · Smart board-aware autocomplete · Live REPL & Serial Plotter · Built-in MCP Server for AI Agents (Claude Code, Codex, Copilot, Gemini) · 1-Click Firmware Flasher · Drag-and-drop file manager  
+Works in **VS Code**, **Cursor**, **Antigravity**, **Windsurf**, and **VSCodium** (via VS Code Marketplace & Open VSX).
 
 [![VS Code Marketplace](https://badgen.net/vs-marketplace/v/markpekar.mpyflow?color=007ACC)](https://marketplace.visualstudio.com/items?itemName=markpekar.mpyflow)
 [![Open VSX](https://img.shields.io/open-vsx/dt/markpekar/mpyflow?label=Open%20VSX&color=a855f7)](https://open-vsx.org/extension/markpekar/mpyflow)
@@ -30,6 +30,7 @@ Works in **VS Code**, **Cursor**, **Windsurf**, and **VSCodium** (via VS Code Ma
 - **Zero COM-port conflicts.** File browsing, uploads, script execution, and the interactive REPL all share one persistent serial connection.
 - **Board-aware MicroPython autocomplete.** Connect an ESP32, Raspberry Pi Pico, or STM32 and MPyFlow automatically installs the right MicroPython type stubs and configures Pylance/Pyright for your workspace.
 - **Effortless run & switch controls.** Run any script with a single click (**▶**), stop infinite loops instantly (**■**), or jump straight to another script (**⏭**) without manually interrupting first.
+- **Built-in MCP Server for AI Agents & LLMs.** Let **Claude Code**, **OpenAI Codex**, **GitHub Copilot**, **Gemini / Antigravity**, **Cursor**, **Windsurf**, and **Cline** run code directly on your connected ESP32/Pico, read live REPL output and tracebacks, fix bugs, and sync files — all sharing the same persistent serial connection with zero COM-port locks.
 
 ---
 
@@ -45,7 +46,8 @@ Works in **VS Code**, **Cursor**, **Windsurf**, and **VSCodium** (via VS Code Ma
 | **Built-in `mip` package install over USB** | ✅ | ❌ | ❌ | ✅ |
 | **Live Serial Plotter (alongside REPL)** | ✅ Built-in + CSV | ❌ | ❌ | ✅ Built-in |
 | **1-Click Firmware Flasher (`esptool` + Pico UF2)** | ✅ | ❌ | ❌ | ✅ |
-| **Full IDE** (VS Code, Cursor, Windsurf, VSCodium) | ✅ | ⚠️ VS Code only | ⚠️ VS Code only | ❌ Standalone |
+| **Built-in AI IDE MCP Server (run & debug on board)** | ✅ Native | ❌ | ❌ | ❌ |
+| **Full IDE** (VS Code, Cursor, Antigravity, Windsurf, VSCodium) | ✅ | ⚠️ VS Code only | ⚠️ VS Code only | ❌ Standalone |
 
 ---
 
@@ -79,6 +81,13 @@ Everything lives in one clean sidebar:
 - **Keyboard shortcuts**: Press **`F5`** while editing a Python file to run it on the connected board, and **`Shift+F5`** to stop execution (guarded by `!inDebugMode` so standard Python debugging is never hijacked).
 - **Live Serial Plotter**: Click **Open Serial Plotter** in the MPyFlow sidebar header (or run `MPyFlow: Open Serial Plotter`) to chart numeric `print()` streams (`temp: 23.5, hum: 48.2`, `ax=0.12 ay=-0.98`, `>adc:1420`, `10, 20, 30`, tuples) on a HiDPI `<canvas>` **without closing or disconnecting the REPL** — with **Pause**, **Clear**, **Window** (`50`–`1000` pts), **Auto Y / Lock Y**, **Auto-clear on run**, interactive channel toggles, hover crosshair, and **Export CSV**.
 - **Instant REPL access**: Click **Open REPL (`>_`)** anytime to stop any running task and drop straight into `>>> `.
+
+### Built-in MCP Server for AI Agents & LLMs (Claude Code, Codex, Copilot, Gemini, Cursor, Windsurf)
+Let your AI coding agent test hardware code directly on the real microcontroller — **without closing REPL or fighting COM-port locks**:
+- **Auto-registers** natively in **VS Code Copilot** (`vscode.lm` MCP provider) and **Cursor** (`vscode.cursor.mcp`), plus 1-click setup via **`MPyFlow: Configure MCP Server for AI Agents`** (`.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.codeium/windsurf/mcp_config.json`, `.vscode/mcp.json`, `.mcp.json`, or stdio proxy fallback).
+- **Works across top AI agents & LLMs**: **Claude Code**, **OpenAI Codex**, **Gemini / Antigravity**, **Cursor**, **Windsurf**, **Cline / Roo Code**, and **GitHub Copilot** over Streamable HTTP (`http://127.0.0.1:27182/mcp`) or the bundled stdio proxy.
+- **13 Hardware Tools**: `mpy_status`, `mpy_list_ports`, `mpy_connect`, `mpy_disconnect`, `mpy_run_code` (inline, workspace file, or `board:/...` with timeout & Ctrl+C recovery), `mpy_read_repl`, `mpy_interrupt`, `mpy_reset`, `mpy_list_files`, `mpy_read_file`, `mpy_write_file`, `mpy_delete_file`, and `mpy_sync_project`.
+- **Live Mirroring**: Scripts executed by the AI agent stream straight into your MPyFlow REPL terminal and Serial Plotter in real time.
 
 ### Board Telemetry, Firmware Flasher, Snippets, `mip` & Controls
 - **1-Click Firmware Flasher (`esptool` & Pico UF2)**: Click the flame icon on **Devices** (or run `MPyFlow: Flash MicroPython Firmware`) to install or update official MicroPython firmware from `micropython.org` or a local `.bin`/`.uf2` file — with lazy `esptool` setup, automatic chip & flash-offset detection (`0x1000` / `0x0` for ESP32, S2, S3, C3, C6, ESP8266), and BOOTSEL `.uf2` drive flashing for Raspberry Pi Pico / Pico W / Pico 2.
@@ -116,6 +125,9 @@ MPyFlow works with any microcontroller supported by `mpremote` and automatically
 **`ImportError: no module named '...'` when running from Repository**
 - Running a file directly from **Repository** executes it in RAM without copying sibling files. Drag the required helper `.py` file (or folder) into **On Board**, or install the library via **Install Package (`mip`)**.
 
+**AI IDE / CLI agent cannot connect via HTTP `url` (e.g. older Cursor / Windsurf builds or stdio-only agents)**
+- Run **`MPyFlow: Configure MCP Server for AI Agents`** and choose **Copy Stdio Proxy Config JSON** to connect via the bundled stdio-to-HTTP bridge instead.
+
 ---
 
 <details>
@@ -132,6 +144,8 @@ MPyFlow works with any microcontroller supported by `mpremote` and automatically
 | `espMpremote.softResetBeforeRun` | `true` | Soft-reset VM before starting a new script run (cleans up leftover `Timer`/`BLE.irq`/`Pin.irq` jobs while keeping Friendly REPL open afterwards). |
 | `espMpremote.autoUploadOnSave` | `false` | Automatically upload saved local workspace files (respecting `.mpyignore`) to the connected board on `Ctrl+S`. |
 | `espMpremote.enableMockDevice` | `false` | Show virtual `mock://esp32-mvp` simulator for testing without hardware. |
+| `espMpremote.mcp.enabled` | `true` | Run the embedded localhost MCP Streamable HTTP server for AI agents. |
+| `espMpremote.mcp.port` | `27182` | Local TCP port on `127.0.0.1` for the MCP server (`0` = random port; falls back automatically if busy). |
 
 </details>
 
@@ -149,6 +163,7 @@ VS Code Extension (TypeScript)
   ├── ReplTerminal (native vscode.Pseudoterminal — REPL + live script stdin/stdout)
   ├── PlotterPanel & PlotterParser (live Webview canvas plotter alongside REPL + CSV export)
   ├── FirmwareFlasher & flashCommands (esptool auto-detect/flash + RP2 BOOTSEL UF2 flashing)
+  ├── McpController / McpHttpServer / McpTools (127.0.0.1 Streamable HTTP + stdio proxy for AI IDEs)
   ├── ExplorerTreeProvider (Project -> On Board / Repository + Devices, bidirectional DnD)
   └── MicroPython Snippets (snippets/micropython.json) & Starter Templates
           │
@@ -163,7 +178,7 @@ Python Sidecar (python/bridge.py)
 npm install
 npm run compile
 
-# Run all automated tests (bridge + local venv/stubs + 15 user-flow tests)
+# Run all automated tests (bridge + local venv/stubs + MCP + 16 user-flow tests)
 npm test
 
 # Run live hardware test suite on a connected board

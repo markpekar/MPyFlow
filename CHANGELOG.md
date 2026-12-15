@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- **Built-in Zero-Dependency MCP Server for AI Agents & LLMs (`src/mcp/`):**
+  - Added an embedded Streamable HTTP MCP server (`src/mcp/McpHttpServer.ts`) bound strictly to `127.0.0.1:27182` (with `Host`/`Origin` validation, automatic ephemeral fallback port when another IDE window holds `27182`, and discovery file cleanup) plus a non-blocking stdio-to-HTTP proxy (`src/mcp/mcpStdioProxy.ts`) sharing the single persistent `MpremoteBridge` serial connection with zero COM-port locks and live output mirroring into `MPyFlow Terminal` and `Serial Plotter`.
+  - Added 13 hardware MCP tools (`src/mcp/McpTools.ts`, `src/mcp/ReplOutputBuffer.ts`): `mpy_status`, `mpy_list_ports`, `mpy_connect`, `mpy_disconnect`, `mpy_run_code` (inline code, workspace file with path-traversal guard, or `board:/...` with timeout/Ctrl+C recovery, UART-interference retry, and 128 KB output cap), `mpy_read_repl` (ANSI-stripped tail buffer), `mpy_interrupt`, `mpy_reset` (`soft` / `hard` with USB-CDC note), `mpy_list_files`, `mpy_read_file`, `mpy_write_file`, `mpy_delete_file` (with `/` and non-recursive directory safety guards + local cache cleanup), and `mpy_sync_project`, with board-op serialization and UI ↔ MCP running-state coordination in `src/execution/ExecutionController.ts`.
+  - Added native auto-registration for VS Code Copilot (`contributes.mcpServerDefinitionProviders` + proposed-API-guarded `vscode.lm.registerMcpServerDefinitionProvider`) and Cursor (`vscode.cursor.mcp.registerServer`), plus `MPyFlow: Configure MCP Server for AI Agents` (`espMpremote.configureMcp` — 1-click config upsert and removal via `src/mcp/McpConfigWriter.ts` for Cursor, Antigravity, Windsurf, VS Code, Claude Code, URL/stdio snippet copy, and fallback-port warning) and `MPyFlow: Show MCP Server Status & Endpoint URL` (`espMpremote.showMcpStatus`), along with settings `espMpremote.mcp.enabled` and `espMpremote.mcp.port`.
+- **Marketplace Metadata, Clean Build & Tests:**
+  - Updated `package.json` (`description`, `keywords`, `clean` script before `tsc -p ./`) and `README.md` for Claude Code, OpenAI Codex, GitHub Copilot, Gemini / Antigravity, Cursor, Windsurf, and Cline.
+  - Added `scripts/test-mcp.mjs` (`npm run test:mcp`) and Flow 16 in `scripts/test-user-flows.mjs` (16 user-flow tests total).
+
 ## 0.2.0
 
 - **Live Serial Plotter (`src/plotter/PlotterParser.ts`, `src/plotter/PlotterPanel.ts`):**

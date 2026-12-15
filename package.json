@@ -1,8 +1,8 @@
 {
   "name": "mpyflow",
   "displayName": "MPyFlow — MicroPython IDE (ESP32, Pico, STM32)",
-  "description": "Zero-setup MicroPython for VS Code & Cursor (ESP32, RP2040/Pico, STM32, ESP8266): run, sync, live REPL, auto-stubs, no COM-port locks. Powered by mpremote.",
-  "version": "0.2.0",
+  "description": "Zero-setup MicroPython IDE + built-in MCP server for VS Code, Cursor, Antigravity, Windsurf, Claude Code, Codex & Copilot (ESP32, Pico, STM32): run, debug REPL/tracebacks, plot, flash.",
+  "version": "0.3.0",
   "publisher": "markpekar",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -31,6 +31,16 @@
     "mpremote",
     "repl",
     "cursor",
+    "antigravity",
+    "windsurf",
+    "mcp",
+    "ai",
+    "claude",
+    "claude-code",
+    "codex",
+    "copilot",
+    "gemini",
+    "cline",
     "stubs",
     "embedded",
     "iot"
@@ -48,6 +58,12 @@
   ],
   "main": "./dist/extension.js",
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "mpyflow.mcpServer",
+        "label": "MPyFlow MicroPython Board"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -272,6 +288,18 @@
         "category": "MPyFlow",
         "title": "Flash MicroPython Firmware — Install or update MicroPython (ESP32, ESP8266, Pico)",
         "icon": "$(flame)"
+      },
+      {
+        "command": "espMpremote.configureMcp",
+        "category": "MPyFlow",
+        "title": "Configure MCP Server for AI Agents (Cursor, Antigravity, Claude Code, Codex, Windsurf, Copilot)",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "espMpremote.showMcpStatus",
+        "category": "MPyFlow",
+        "title": "Show MCP Server Status & Endpoint URL",
+        "icon": "$(radio-tower)"
       }
     ],
     "snippets": [
@@ -597,17 +625,29 @@
           "type": "boolean",
           "default": false,
           "description": "Automatically upload saved local workspace files (respecting .mpyignore) to the connected MicroPython board on Ctrl+S."
+        },
+        "espMpremote.mcp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run an embedded localhost MCP (Model Context Protocol) Streamable HTTP server so AI agents (Cursor, Antigravity, Claude Code, OpenAI Codex, Windsurf, Cline, VS Code Copilot) can execute code on the connected board and read REPL/traceback output."
+        },
+        "espMpremote.mcp.port": {
+          "type": "number",
+          "default": 27182,
+          "description": "Local TCP port for the embedded MCP Streamable HTTP server on 127.0.0.1 (0 picks a random available port; falls back automatically if busy)."
         }
       }
     }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "compile": "npm run clean && tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test": "npm run compile && npm run test:bridge && npm run test:env && npm run test:flows",
+    "test": "npm run compile && npm run test:bridge && npm run test:env && npm run test:mcp && npm run test:flows",
     "test:bridge": "node scripts/test-bridge.mjs",
     "test:env": "node scripts/test-env.mjs",
+    "test:mcp": "node scripts/test-mcp.mjs",
     "test:flows": "node scripts/test-user-flows.mjs"
   },
   "devDependencies": {

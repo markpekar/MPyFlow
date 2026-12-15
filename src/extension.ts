@@ -13,11 +13,13 @@ import { ExecutionController } from "./execution/ExecutionController";
 import { AutoUploadManager } from "./fs/AutoUploadManager";
 import { BoardCacheManager } from "./fs/BoardCacheManager";
 import { DeviceFileSystemProvider, MPREMOTE_FS_SCHEME } from "./fs/DeviceFileSystemProvider";
+import { McpController } from "./mcp/McpController";
 import { PlotterPanel } from "./plotter/PlotterPanel";
 import { ExtensionLogger } from "./utils/ExtensionLogger";
 import { ExplorerTreeProvider } from "./views/ExplorerTreeProvider";
 
 let activeBridge: MpremoteBridge | undefined;
+let activeMcp: McpController | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   const logger = new ExtensionLogger("MPyFlow");
@@ -86,6 +88,22 @@ export function activate(context: vscode.ExtensionContext): void {
       void connection.refreshDeviceStats();
     }
   };
+  const mcpController = new McpController({
+    context,
+    bridge,
+    logger,
+    execution,
+    connection,
+    explorerProvider,
+    boardCache,
+    envController,
+    plotter,
+  });
+  activeMcp = mcpController;
+  execution.setExternalExecutionHooks({
+    isRunning: () => mcpController.isMcpScriptRunning(),
+    stop: () => mcpController.stopMcpScript(),
+  });
   const autoUpload = new AutoUploadManager({
     bridge,
     boardCache,
@@ -157,15 +175,23 @@ export function activate(context: vscode.ExtensionContext): void {
       execution,
       envController,
     }),
-    ...registerEnvCommands(envController)
+    ...registerEnvCommands(envController),
+    mcpController,
+    ...mcpController.registerCommands()
   );
 
   // Start bridge and immediately check connected devices (do not block startup with installation)
   void envController.startBridgeAndCheckDevices();
   void envController.checkPythonExtension();
+  void mcpController.startIfEnabled().catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.log(`[mcp] Startup skipped: ${msg}`);
+  });
 }
 
 export function deactivate(): void {
+  activeMcp?.dispose();
+  activeMcp = undefined;
   activeBridge?.dispose();
   activeBridge = undefined;
 }

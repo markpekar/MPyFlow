@@ -39,19 +39,17 @@ let errorMessages = [];
 let warningMessages = [];
 let statusBarMessages = [];
 let statusBarItem = { text: "", tooltip: "", command: "", show: () => {}, dispose: () => {} };
-const configOverrides = {};
+const configOverrides = { "mcp.port": 0 };
 const quickPickQueue = [];
 let mockWorkspaceFolders = [{ name: "TestRepo", uri: { fsPath: tmpWs } }];
 let createdWebviews = [];
 let nextSaveDialogUri = null;
 let nextOpenDialogUris = undefined;
 let clipboardText = "";
+let registeredMcpProviders = {};
 
-const origLoad = Module._load;
-Module._load = function (request, parent, isMain) {
-  if (request === "vscode") {
-    return {
-      EventEmitter: class {
+const mockVscode = {
+  EventEmitter: class {
         constructor() {
           this._listeners = [];
           this.event = (fn) => {
@@ -61,6 +59,9 @@ Module._load = function (request, parent, isMain) {
         }
         fire(v) {
           for (const fn of this._listeners) fn(v);
+        }
+        dispose() {
+          this._listeners = [];
         }
       },
       TreeItem: class {
@@ -143,6 +144,7 @@ Module._load = function (request, parent, isMain) {
           saveListeners.push(fn);
           return { dispose: () => {} };
         },
+        onDidChangeConfiguration: () => ({ dispose: () => {} }),
         fs: {
           delete: async (uri) => {
             fs.rmSync(uri.fsPath, { recursive: true, force: true });
@@ -272,7 +274,24 @@ Module._load = function (request, parent, isMain) {
           return { dispose: () => {} };
         },
       },
+      McpHttpServerDefinition: class {
+        constructor(label, uri) {
+          this.label = label;
+          this.uri = uri;
+        }
+      },
+      lm: {
+        registerMcpServerDefinitionProvider: (id, provider) => {
+          registeredMcpProviders[id] = provider;
+          return { dispose: () => {} };
+        },
+      },
     };
+
+const origLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === "vscode") {
+    return mockVscode;
   }
   return origLoad.apply(this, arguments);
 };
@@ -1080,6 +1099,146 @@ async function run() {
     }
     console.log("[Flow 15] Firmware Flasher manifest & UF2 drive flow OK");
 
+    // Flow 16: Embedded MCP server auto-registration, live HTTP execution & IDE config command
+    const mcpPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
+    assert.ok(
+      (mcpPkg.contributes?.mcpServerDefinitionProviders ?? []).some(
+        (p) => p.id === "mpyflow.mcpServer"
+      ),
+      "package.json must declare mpyflow.mcpServer definition provider"
+    );
+    assert.ok(
+      (mcpPkg.contributes?.commands ?? []).some((c) => c.command === "espMpremote.configureMcp"),
+      "package.json must declare espMpremote.configureMcp"
+    );
+    assert.ok(
+      (mcpPkg.contributes?.commands ?? []).some((c) => c.command === "espMpremote.showMcpStatus"),
+      "package.json must declare espMpremote.showMcpStatus"
+    );
+
+    const mcpProvider = registeredMcpProviders["mpyflow.mcpServer"];
+    assert.ok(mcpProvider, "Extension must register mpyflow.mcpServer provider");
+    const defs = await mcpProvider.provideMcpServerDefinitions();
+    assert.equal(defs.length, 1, "Expected 1 live MCP server definition");
+    const mcpEndpointUrl = defs[0].uri.toString();
+    assert.match(mcpEndpointUrl, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+
+    // Connect to mock device and execute code via the live MCP HTTP endpoint
+    const root16 = await tree.getChildren();
+    const devices16 = await tree.getChildren(root16[1]);
+    const mockDevice16 = devices16.find((d) => d.label === "mock://esp32-mvp");
+    await commands["espMpremote.connectDevice"](mockDevice16);
+
+    const mcpRunResp = await fetch(mcpEndpointUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "mpy_run_code",
+          arguments: { code: "print('MCP_FLOW16_OK')" },
+        },
+      }),
+    });
+    assert.equal(mcpRunResp.status, 200);
+    const mcpRunJson = await mcpRunResp.json();
+    const mcpToolPayload = JSON.parse(mcpRunJson.result.content[0].text);
+    assert.equal(mcpToolPayload.ok, true);
+    assert.ok(
+      mcpToolPayload.stdout.includes("MCP_FLOW16_OK"),
+      `Expected MCP_FLOW16_OK in MCP stdout, got: ${mcpToolPayload.stdout}`
+    );
+    const terminalWrites16 = createdTerminals.flatMap((t) => t.writes).join("");
+    assert.ok(
+      terminalWrites16.includes("MCP_FLOW16_OK"),
+      "MCP execution output must be mirrored into MPyFlow REPL terminal"
+    );
+
+    // Configure Cursor workspace MCP config via command, then remove only 'mpyflow' entry
+    quickPickQueue.push((items) => items.find((i) => i.target === "cursor-workspace"));
+    await commands["espMpremote.configureMcp"]();
+    const cursorMcpFile = path.join(tmpWs, ".cursor", "mcp.json");
+    assert.ok(fs.existsSync(cursorMcpFile), ".cursor/mcp.json must be created by configureMcp");
+    const cursorMcpCfg = JSON.parse(fs.readFileSync(cursorMcpFile, "utf-8"));
+    assert.equal(cursorMcpCfg.mcpServers.mpyflow.url, mcpEndpointUrl);
+
+    quickPickQueue.push(
+      (items) => items.find((i) => i.actionKind === "remove"),
+      (items) => items.find((i) => i.target === "cursor-workspace")
+    );
+    await commands["espMpremote.configureMcp"]();
+    const cursorMcpAfterRm = JSON.parse(fs.readFileSync(cursorMcpFile, "utf-8"));
+    assert.equal("mpyflow" in (cursorMcpAfterRm.mcpServers ?? {}), false);
+
+    // Verify UI disconnect cleanly stops a background MCP script (ExecutionController <-> McpController handoff)
+    const mcpBgResp = await fetch(mcpEndpointUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "mpy_run_code",
+          arguments: {
+            code: "import time\ntime.sleep(3)",
+            timeoutMs: 500,
+            interruptOnTimeout: false,
+          },
+        },
+      }),
+    });
+    assert.equal(mcpBgResp.status, 200);
+    const mcpBgPayload = JSON.parse((await mcpBgResp.json()).result.content[0].text);
+    assert.equal(mcpBgPayload.stillRunning, true);
+    assert.equal(contexts["espMpremote.isScriptRunning"], true);
+
+    await commands["espMpremote.disconnectDevice"]();
+    assert.equal(contexts["espMpremote.isScriptRunning"], false);
+
+    // Proposed-API getter guard regression test (VS Code / Cursor builds throwing on property read)
+    const { McpController } = require(path.join(rootDir, "dist", "mcp", "McpController.js"));
+    const origLmDesc = Object.getOwnPropertyDescriptor(mockVscode, "lm");
+    const origCursorDesc = Object.getOwnPropertyDescriptor(mockVscode, "cursor");
+    Object.defineProperty(mockVscode, "lm", {
+      configurable: true,
+      get() {
+        throw new Error("Extension 'markpekar.mpyflow' CANNOT use API proposal: mcpServerProvider");
+      },
+    });
+    Object.defineProperty(mockVscode, "cursor", {
+      configurable: true,
+      get() {
+        throw new Error("Cursor proposed API unavailable");
+      },
+    });
+    try {
+      const guardedMcp = new McpController({
+        context: ctx,
+        bridge: { on: () => {}, off: () => {}, currentPort: null },
+        logger: { log: () => {}, append: () => {} },
+        execution: { isRunning: false, isLocalRunning: false },
+        connection: {},
+        explorerProvider: {},
+        boardCache: {},
+        envController: {},
+        plotter: {},
+      });
+      await guardedMcp.startIfEnabled();
+      assert.match(guardedMcp.getEndpointUrl() || "", /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+      guardedMcp.dispose();
+    } finally {
+      if (origLmDesc) Object.defineProperty(mockVscode, "lm", origLmDesc);
+      if (origCursorDesc) {
+        Object.defineProperty(mockVscode, "cursor", origCursorDesc);
+      } else {
+        delete mockVscode.cursor;
+      }
+    }
+    console.log("[Flow 16] Embedded MCP server, live board run, UI/MCP handoff & proposed-API guard OK");
+
     // Flow 9: Graceful deactivate (no 'Channel has been closed' errors)
     for (const sub of ctx.subscriptions) {
       sub.dispose();
@@ -1088,7 +1247,7 @@ async function run() {
     assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
     console.log("[Flow 9] Graceful deactivate with zero errors OK");
 
-    console.log("\nALL 15 USER-FLOW TESTS PASSED.");
+    console.log("\nALL 16 USER-FLOW TESTS PASSED.");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

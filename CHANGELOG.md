@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0
+
+- **Live Serial Plotter (`src/plotter/PlotterParser.ts`, `src/plotter/PlotterPanel.ts`):**
+  - Added `MPyFlow: Open Serial Plotter` (`espMpremote.openPlotter`) and a header button in the MPyFlow explorer view to chart live numeric `print()` output on a HiDPI `<canvas>` **simultaneously alongside the REPL** without closing or locking the serial port.
+  - Supports named pairs (`temp:23.5 hum:48.2`, `temp: 23.5, hum: 48.2`, `ax=0.12 ay=-0.98`), Teleplot (`>adc:1420`, `>adc:ts:val`), positional numbers (`10, 20, 30`), Python tuples/lists, and scientific notation while filtering out non-numeric logs, banners, and tracebacks.
+  - Includes `40 ms` batched rendering, `5000`-sample ring buffer, **Pause / Resume**, **Clear**, **Window** (`50`–`1000` pts), **Auto Y / Lock Y**, **Auto-clear on run**, clickable channel legend (`min..max` + toggle), hover crosshair tooltip, **Copy Demo Script**, and **Export CSV**.
+- **1-Click Firmware Flasher (`src/flasher/FirmwareFlasher.ts`, `src/commands/flashCommands.ts`):**
+  - Added `MPyFlow: Flash MicroPython Firmware` (`espMpremote.flashFirmware`), inline action on **Devices**, and device context menu action covering 10 board profiles (`ESP32_GENERIC`, `ESP32_GENERIC_S3`, `ESP32_GENERIC_S2`, `ESP32_GENERIC_C3`, `ESP32_GENERIC_C6`, `ESP8266_GENERIC`, `RPI_PICO`, `RPI_PICO_W`, `RPI_PICO2`, `RPI_PICO2_W`).
+  - Fetches live stable firmware releases from `micropython.org` (strictly filtered by `.bin` vs `.uf2`, cached under `globalStorage/firmware-cache/`) or accepts local `.bin` / `.uf2` files.
+  - Lazily installs `esptool` into the managed `.venv`, auto-detects the connected ESP chip, applies official flash offsets (`0x1000` / `0x0`), optionally erases flash, streams write progress `%`, and supports RP2040/RP2350 BOOTSEL UF2 drive detection and flashing (`INFO_UF2.TXT` verified).
+- **Cross-Platform CI & OIDC Releases (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
+  - Added GitHub Actions CI matrix running `npm ci` + `npm test` on `windows-latest`, `ubuntu-latest`, and `macos-latest`, updated test scripts (`test-bridge.mjs`, `test-env.mjs`, `test-user-flows.mjs`, `test-hardware.mjs`) to use cross-platform `getVenvPythonPath`, excluded `.github/**` in `.vscodeignore`, and added the CI badge to `README.md`.
+  - Added automated tag-triggered (`v*.*.*`) release workflow with tag/version validation, `npm test` gate, `.vsix` packaging, VS Code Marketplace Trusted Publishing (`--oidc`), Open VSX publishing, and GitHub Release creation with changelog notes.
+- **Expanded Automated & Hardware Tests:**
+  - Added `[11b]` (`PlotterParser`) and `[11c]` (`FirmwareFlasher`) unit checks in `scripts/test-bridge.mjs`, Flows 14–15 in `scripts/test-user-flows.mjs` (15 flows total), and Tests `[15]`–`[16]` in `scripts/test-hardware.mjs` (16 real-hardware tests including live `micropython.org` catalog + non-destructive `esptool chip_id` on `COM3`).
+
 ## 0.1.7
 
 - **Fixed Raw REPL `b'ra'` desync & slow `boot.py` soft resets (`python/bridge.py`):**

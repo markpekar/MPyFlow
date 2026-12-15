@@ -5,12 +5,13 @@
 # MPyFlow
 
 **Plug in any MicroPython board and start coding in seconds.**  
-Zero manual Python setup · Smart board-aware autocomplete · Live interactive terminal · Drag-and-drop file manager  
+Zero manual Python setup · Smart board-aware autocomplete · Live REPL & Serial Plotter · 1-Click Firmware Flasher · Drag-and-drop file manager  
 Works in **VS Code**, **Cursor**, **Windsurf**, and **VSCodium** (via VS Code Marketplace & Open VSX).
 
 [![VS Code Marketplace](https://badgen.net/vs-marketplace/v/markpekar.mpyflow?color=007ACC)](https://marketplace.visualstudio.com/items?itemName=markpekar.mpyflow)
 [![Open VSX](https://img.shields.io/open-vsx/dt/markpekar/mpyflow?label=Open%20VSX&color=a855f7)](https://open-vsx.org/extension/markpekar/mpyflow)
 [![GitHub Stars](https://img.shields.io/github/stars/markpekar/MPyFlow?style=flat&color=f59e0b)](https://github.com/markpekar/MPyFlow)
+[![CI](https://github.com/markpekar/MPyFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/markpekar/MPyFlow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3fb950.svg)](./LICENSE)
 [![Boards](https://img.shields.io/badge/Boards-ESP32%20%7C%20RP2040%2FRP2350%20%7C%20STM32%20%7C%20ESP8266%20%7C%20SAMD-f59e0b.svg)](#supported-boards)
 
@@ -42,13 +43,15 @@ Works in **VS Code**, **Cursor**, **Windsurf**, and **VSCodium** (via VS Code Ma
 | **Single connection / no COM-port locks** | ✅ | ⚠️ | ✅ | ✅ |
 | **Board-aware Pylance / Pyright stubs** | ✅ Auto | ❌ | ✅ Pico only | Basic |
 | **Built-in `mip` package install over USB** | ✅ | ❌ | ❌ | ✅ |
+| **Live Serial Plotter (alongside REPL)** | ✅ Built-in + CSV | ❌ | ❌ | ✅ Built-in |
+| **1-Click Firmware Flasher (`esptool` + Pico UF2)** | ✅ | ❌ | ❌ | ✅ |
 | **Full IDE** (VS Code, Cursor, Windsurf, VSCodium) | ✅ | ⚠️ VS Code only | ⚠️ VS Code only | ❌ Standalone |
 
 ---
 
 ## Quick Start
 
-1. **Connect your board** via a USB data cable (or start from an empty folder with **Initialize MicroPython Project...** in **Repository**).
+1. **Connect your board** via a USB data cable (if your board doesn't have MicroPython installed yet, click the flame icon in **Devices** or run **`MPyFlow: Flash MicroPython Firmware`**; you can also start from an empty folder with **Initialize MicroPython Project...** in **Repository**).
 2. Open the **MPyFlow** icon in the VS Code Activity Bar and click your board under **Devices**.
 3. Press **`F5`** (or click the green **▶**) next to any `.py` file to run it immediately — or drag files/folders between **Repository** and **On Board**.
 
@@ -74,9 +77,11 @@ Everything lives in one clean sidebar:
   - **Red ■** (with green `● running` highlight) — Stop the active script (`Ctrl+C`).
   - **Amber ⏭** — Stop the currently running script and immediately launch another file.
 - **Keyboard shortcuts**: Press **`F5`** while editing a Python file to run it on the connected board, and **`Shift+F5`** to stop execution (guarded by `!inDebugMode` so standard Python debugging is never hijacked).
+- **Live Serial Plotter**: Click **Open Serial Plotter** in the MPyFlow sidebar header (or run `MPyFlow: Open Serial Plotter`) to chart numeric `print()` streams (`temp: 23.5, hum: 48.2`, `ax=0.12 ay=-0.98`, `>adc:1420`, `10, 20, 30`, tuples) on a HiDPI `<canvas>` **without closing or disconnecting the REPL** — with **Pause**, **Clear**, **Window** (`50`–`1000` pts), **Auto Y / Lock Y**, **Auto-clear on run**, interactive channel toggles, hover crosshair, and **Export CSV**.
 - **Instant REPL access**: Click **Open REPL (`>_`)** anytime to stop any running task and drop straight into `>>> `.
 
-### Board Telemetry, Snippets, `mip` & Controls
+### Board Telemetry, Firmware Flasher, Snippets, `mip` & Controls
+- **1-Click Firmware Flasher (`esptool` & Pico UF2)**: Click the flame icon on **Devices** (or run `MPyFlow: Flash MicroPython Firmware`) to install or update official MicroPython firmware from `micropython.org` or a local `.bin`/`.uf2` file — with lazy `esptool` setup, automatic chip & flash-offset detection (`0x1000` / `0x0` for ESP32, S2, S3, C3, C6, ESP8266), and BOOTSEL `.uf2` drive flashing for Raspberry Pi Pico / Pico W / Pico 2.
 - **Live RAM, Flash & CPU Telemetry**: View free RAM and free Flash directly in the VS Code Status Bar and **On Board** section (with CPU MHz and totals on hover), updated safely when the board is idle or via **`MPyFlow: Refresh Board Memory & Flash Stats`**.
 - **15 MicroPython Snippets**: Type `mp-` in any Python file for ready-to-use snippets (`mp-blink`, `mp-pin-in`, `mp-irq`, `mp-timer`, `mp-adc`, `mp-pwm`, `mp-i2c`, `mp-spi`, `mp-uart`, `mp-wifi`, `mp-ap`, `mp-async`, `mp-http`, `mp-mqtt`, `mp-mem`).
 - **Install libraries over USB (`mip`)**: Click the package icon on **On Board** (or run `MPyFlow: Install Package (mip)`) to install packages from `micropython-lib` or GitHub (e.g. `umqtt.simple`, `ssd1306`, `github:user/repo/package.json`) directly into `/lib` — no Wi-Fi required on the board.
@@ -142,6 +147,8 @@ VS Code Extension (TypeScript)
   ├── AutoUploadManager (optional Ctrl+S workspace auto-upload respecting .mpyignore)
   ├── ProjectSync (incremental sync + .mpyignore)
   ├── ReplTerminal (native vscode.Pseudoterminal — REPL + live script stdin/stdout)
+  ├── PlotterPanel & PlotterParser (live Webview canvas plotter alongside REPL + CSV export)
+  ├── FirmwareFlasher & flashCommands (esptool auto-detect/flash + RP2 BOOTSEL UF2 flashing)
   ├── ExplorerTreeProvider (Project -> On Board / Repository + Devices, bidirectional DnD)
   └── MicroPython Snippets (snippets/micropython.json) & Starter Templates
           │
@@ -156,7 +163,7 @@ Python Sidecar (python/bridge.py)
 npm install
 npm run compile
 
-# Run all automated tests (bridge + local venv/stubs + 13 user-flow tests)
+# Run all automated tests (bridge + local venv/stubs + 15 user-flow tests)
 npm test
 
 # Run live hardware test suite on a connected board

@@ -9,11 +9,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const { MpremoteBridge } = require(path.join(rootDir, "dist", "bridge", "MpremoteBridge.js"));
+const { getVenvPythonPath } = require(path.join(rootDir, "dist", "env", "EnvironmentManager.js"));
 const { PROJECT_TEMPLATES } = require(path.join(rootDir, "dist", "commands", "projectTemplates.js"));
+const { PlotterStreamParser } = require(path.join(rootDir, "dist", "plotter", "PlotterParser.js"));
+const {
+  FIRMWARE_BOARDS,
+  fetchBoardReleases,
+  ensureEsptool,
+  detectEspChip,
+} = require(path.join(rootDir, "dist", "flasher", "FirmwareFlasher.js"));
 
 async function main() {
+  const venvPy = getVenvPythonPath(path.join(rootDir, ".venv"));
   const b = new MpremoteBridge(
-    path.join(rootDir, ".venv", "Scripts", "python.exe"),
+    venvPy,
     path.join(rootDir, "python", "bridge.py")
   );
   b.on("log", (l) => console.error(" ", l));
@@ -196,10 +205,59 @@ async function main() {
   }
   console.log("[14] 5 consecutive F5 softReset=true runs + interleaved stats OK");
 
+  // 15. Live Serial Plotter stream parsing against real MicroPython output on hardware
+  const hwPlotParser = new PlotterStreamParser();
+  const hwSamples = [];
+  const onPlotChunk = (chunk) => {
+    hwSamples.push(...hwPlotParser.feed(chunk));
+  };
+  b.on("execOutput", onPlotChunk);
+  const plotScript =
+    "import math\n" +
+    "for i in range(10):\n" +
+    "    print('sin:', round(math.sin(i * 0.5), 4), 'cos:', round(math.cos(i * 0.5), 4))\n" +
+    "for i in range(3):\n" +
+    "    print(i, i * 2)\n";
+  const plotRes = await b.execCode(plotScript, 10000, true);
+  b.off("execOutput", onPlotChunk);
+  assert.equal(plotRes.stderr, "", `Unexpected plotter script stderr: ${plotRes.stderr}`);
+  assert.equal(hwSamples.length, 13, `Expected 13 parsed samples from COM3, got ${hwSamples.length}`);
+  assert.ok("sin" in hwSamples[0].values && "cos" in hwSamples[0].values, "Expected sin/cos channels");
+  assert.deepEqual(hwSamples[12].values, { ch1: 2, ch2: 4 });
+  console.log(`[15] Live Serial Plotter parsed ${hwSamples.length}/13 real samples from ${targetPort} OK`);
+
+  // 16. SAFE Read-Only Firmware Flasher check (fetch micropython.org releases + esptool chip_id, NO flash erase/write!)
+  const s3Profile = FIRMWARE_BOARDS.find((x) => x.id === "ESP32_GENERIC_S3");
+  const picoProfile = FIRMWARE_BOARDS.find((x) => x.id === "RPI_PICO");
+  const [s3Rels, picoRels] = await Promise.all([
+    fetchBoardReleases(s3Profile),
+    fetchBoardReleases(picoProfile),
+  ]);
+  assert.ok(s3Rels.length > 0 && s3Rels[0].filename.endsWith(".bin"), "Expected live ESP32-S3 .bin releases");
+  assert.ok(picoRels.length > 0 && picoRels[0].filename.endsWith(".uf2"), "Expected live Pico .uf2 releases");
+  console.log(
+    `[16a] micropython.org live catalog OK: S3=${s3Rels[0].filename}, Pico=${picoRels[0].filename}`
+  );
+
+  // Release COM3 so esptool can read chip_id, then reconnect cleanly to verify intact board files
+  await b.disconnect();
+  await ensureEsptool(venvPy, (line) => console.log("  [esptool]", line));
+  const detectedChip = await detectEspChip(venvPy, targetPort);
+  console.log(`[16b] Read-only esptool chip_id on ${targetPort}:`, detectedChip);
+  assert.ok(detectedChip && detectedChip.chip.startsWith("esp"), `Expected ESP chip detection, got: ${JSON.stringify(detectedChip)}`);
+
+  await b.connect(targetPort, 115200);
+  const afterFlashCheckFiles = await b.listDir("/");
+  console.log(
+    `[16c] Reconnected ${targetPort} cleanly; board files intact:`,
+    afterFlashCheckFiles.map((e) => e.name)
+  );
+  assert.ok(afterFlashCheckFiles.length > 0, "Expected existing board files to remain intact");
+
   await b.disconnect();
   b.dispose();
   console.log(
-    `\nALL 14 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
+    `\nALL 16 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
   );
 }
 

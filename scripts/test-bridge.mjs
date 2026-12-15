@@ -11,6 +11,22 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
 const { MpremoteBridge } = require(path.join(rootDir, "dist", "bridge", "MpremoteBridge.js"));
+const { getVenvPythonPath } = require(path.join(rootDir, "dist", "env", "EnvironmentManager.js"));
+const {
+  parsePlotLine,
+  PlotterStreamParser,
+  samplesToCsv,
+} = require(path.join(rootDir, "dist", "plotter", "PlotterParser.js"));
+const {
+  FIRMWARE_BOARDS,
+  parseMicroPythonDownloadHtml,
+  parseEsptoolChipOutput,
+  parseEsptoolProgress,
+  buildEsptoolEraseArgs,
+  buildEsptoolWriteArgs,
+  detectUf2Drives,
+  flashUf2ToDrive,
+} = require(path.join(rootDir, "dist", "flasher", "FirmwareFlasher.js"));
 const {
   syncProjectToBoard,
   syncBoardToProject,
@@ -19,8 +35,9 @@ const {
 } = require(path.join(rootDir, "dist", "fs", "ProjectSync.js"));
 
 async function main() {
+  const defaultPy = process.platform === "win32" ? "python" : "python3";
   const bridgePath = path.join(rootDir, "python", "bridge.py");
-  const bridge = new MpremoteBridge("python", bridgePath);
+  const bridge = new MpremoteBridge(defaultPy, bridgePath);
 
   const replChunks = [];
   const states = [];
@@ -250,8 +267,8 @@ async function main() {
   console.log("[10] Background jobs, softResetBeforeRun, interrupt vs softReset & busy/idle OK");
 
   // 11. Python sidecar helper unit checks (strip_friendly_repl_banner & is_uart_interference_error)
-  const venvPython = path.join(rootDir, ".venv", "Scripts", "python.exe");
-  const pyExe = fs.existsSync(venvPython) ? venvPython : "python";
+  const venvPython = getVenvPythonPath(path.join(rootDir, ".venv"));
+  const pyExe = fs.existsSync(venvPython) ? venvPython : defaultPy;
   const pyCheck = spawnSync(
     pyExe,
     [
@@ -327,6 +344,109 @@ async function main() {
     `Expected PY_HELPERS_OK in output, got stdout=${pyCheck.stdout} stderr=${pyCheck.stderr}`
   );
   console.log("[11] Python sidecar banner-strip & UART-interference helpers OK");
+
+  // 11b. PlotterParser unit checks
+  assert.deepEqual(parsePlotLine("temp:23.5 hum:48.2"), { temp: 23.5, hum: 48.2 });
+  assert.deepEqual(parsePlotLine("temp: 23.5, hum: 48.2"), { temp: 23.5, hum: 48.2 });
+  assert.deepEqual(parsePlotLine("ax=0.12 ay=-0.98"), { ax: 0.12, ay: -0.98 });
+  assert.deepEqual(parsePlotLine(">adc:1420"), { adc: 1420 });
+  assert.deepEqual(parsePlotLine(">adc:1700000:1420"), { adc: 1420 });
+  assert.deepEqual(parsePlotLine("10, 20, 30"), { ch1: 10, ch2: 20, ch3: 30 });
+  assert.deepEqual(parsePlotLine("(1.5, -2.5)"), { ch1: 1.5, ch2: -2.5 });
+  assert.deepEqual(parsePlotLine("[100, 200]"), { ch1: 100, ch2: 200 });
+  assert.deepEqual(parsePlotLine("1.2e-3\t-4.5"), { ch1: 0.0012, ch2: -4.5 });
+  assert.deepEqual(parsePlotLine("\x1b[32m>>> temp: 21.0\x1b[0m\r"), { temp: 21 });
+  assert.equal(parsePlotLine("RAM free: 8309296 / 8321536 bytes"), null);
+  assert.equal(parsePlotLine("Connecting to Wi-Fi..."), null);
+  assert.equal(parsePlotLine("Traceback (most recent call last):"), null);
+  assert.equal(parsePlotLine("TICK 1"), null);
+
+  const streamParser = new PlotterStreamParser();
+  assert.equal(streamParser.feed("sin: 0.5 cos: -0.").length, 0);
+  const flushed = streamParser.feed("866\r\nnoise line\r\n12, 34\n", 1000);
+  assert.equal(flushed.length, 2);
+  assert.deepEqual(flushed[0].values, { sin: 0.5, cos: -0.866 });
+  assert.deepEqual(flushed[1].values, { ch1: 12, ch2: 34 });
+  const csv = samplesToCsv(flushed, ["sin", "cos", "ch1", "ch2"]);
+  assert.ok(csv.startsWith("timestamp_ms,sin,cos,ch1,ch2\n"));
+  assert.ok(csv.includes("1000,0.5,-0.866,,\n"));
+  assert.ok(csv.includes("1000,,,12,34\n"));
+  console.log("[11b] PlotterParser formats, chunking, log rejection & CSV OK");
+
+  // 11c. FirmwareFlasher unit checks (HTML release parsing, esptool parsing/args, mock UF2 drive)
+  const s3Board = FIRMWARE_BOARDS.find((b) => b.id === "ESP32_GENERIC_S3");
+  const picoBoard = FIRMWARE_BOARDS.find((b) => b.id === "RPI_PICO");
+  const esp32Board = FIRMWARE_BOARDS.find((b) => b.id === "ESP32_GENERIC");
+  const sampleHtml = `
+    <a href="/resources/firmware/ESP32_GENERIC_S3-20260824-v1.29.0.uf2">uf2</a>
+    <a href="/resources/firmware/ESP32_GENERIC_S3-SPIRAM_OCT-20260824-v1.29.0.bin">spiram</a>
+    <a href="/resources/firmware/ESP32_GENERIC_S3-20260901-v1.30.0-preview.1.bin">preview</a>
+    <a href="/resources/firmware/ESP32_GENERIC_S3-20260824-v1.29.0.bin">base</a>
+    <a href="/resources/firmware/ESP32_GENERIC_S3-20260406-v1.28.0.bin">old</a>
+    <a href="/resources/firmware/RPI_PICO-20260824-v1.29.0.uf2">pico</a>
+  `;
+  const s3Releases = parseMicroPythonDownloadHtml(sampleHtml, s3Board);
+  assert.equal(s3Releases.length, 3, "Preview & .uf2 must be excluded for ESP32_GENERIC_S3");
+  assert.equal(s3Releases[0].filename, "ESP32_GENERIC_S3-20260824-v1.29.0.bin");
+  assert.equal(s3Releases[1].filename, "ESP32_GENERIC_S3-20260406-v1.28.0.bin");
+  assert.equal(s3Releases[2].variant, "SPIRAM_OCT");
+  const picoReleases = parseMicroPythonDownloadHtml(sampleHtml, picoBoard);
+  assert.equal(picoReleases.length, 1);
+  assert.equal(picoReleases[0].filename, "RPI_PICO-20260824-v1.29.0.uf2");
+
+  assert.equal(parseEsptoolChipOutput("Detecting chip type... ESP32-S3")?.chip, "esp32s3");
+  assert.equal(parseEsptoolChipOutput("Chip is ESP32-C3 (QFN32)")?.chip, "esp32c3");
+  assert.equal(parseEsptoolChipOutput("Detecting chip type... ESP32-C6")?.chip, "esp32c6");
+  assert.equal(parseEsptoolChipOutput("Detecting chip type... ESP32-S2")?.chip, "esp32s2");
+  assert.equal(parseEsptoolChipOutput("Detecting chip type... ESP32")?.chip, "esp32");
+  assert.equal(parseEsptoolChipOutput("Detecting chip type... ESP8266")?.chip, "esp8266");
+  assert.equal(parseEsptoolProgress("Writing at 0x00010000... (42 %)"), 42);
+  assert.deepEqual(buildEsptoolEraseArgs("COM3", "esp32s3"), [
+    "-m",
+    "esptool",
+    "--chip",
+    "esp32s3",
+    "--port",
+    "COM3",
+    "erase_flash",
+  ]);
+  assert.deepEqual(buildEsptoolWriteArgs("COM3", esp32Board.esptoolChip, esp32Board.flashOffset, "fw.bin"), [
+    "-m",
+    "esptool",
+    "--chip",
+    "esp32",
+    "--port",
+    "COM3",
+    "--baud",
+    "460800",
+    "write_flash",
+    "-z",
+    "0x1000",
+    "fw.bin",
+  ]);
+
+  const tmpUf2Root = fs.mkdtempSync(path.join(os.tmpdir(), "esp-uf2-test-"));
+  const nonUf2Dir = fs.mkdtempSync(path.join(os.tmpdir(), "esp-non-uf2-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpUf2Root, "INFO_UF2.TXT"),
+      "UF2 Bootloader v3.0\nModel: Raspberry Pi Pico\nBoard-ID: RPI-RP2\n",
+      "utf-8"
+    );
+    const fakeUf2 = path.join(nonUf2Dir, "RPI_PICO-v1.29.0.uf2");
+    fs.writeFileSync(fakeUf2, "UF2DATA", "utf-8");
+
+    const drives = detectUf2Drives([tmpUf2Root, nonUf2Dir]);
+    assert.equal(drives.length, 1);
+    assert.equal(drives[0].boardHint, "RPI_PICO");
+    const copiedPath = flashUf2ToDrive(fakeUf2, tmpUf2Root);
+    assert.equal(fs.readFileSync(copiedPath, "utf-8"), "UF2DATA");
+    assert.throws(() => flashUf2ToDrive(fakeUf2, nonUf2Dir), /missing INFO_UF2\.TXT/);
+  } finally {
+    fs.rmSync(tmpUf2Root, { recursive: true, force: true });
+    fs.rmSync(nonUf2Dir, { recursive: true, force: true });
+  }
+  console.log("[11c] FirmwareFlasher HTML parser, esptool args/chips & UF2 safety OK");
 
   // 12. Delete temp file and disconnect
   await bridge.removeFile("/test_mvp.py");

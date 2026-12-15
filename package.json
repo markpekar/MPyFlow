@@ -2,7 +2,7 @@
   "name": "mpyflow",
   "displayName": "MPyFlow — MicroPython IDE (ESP32, Pico, STM32)",
   "description": "Zero-setup MicroPython for VS Code & Cursor (ESP32, RP2040/Pico, STM32, ESP8266): run, sync, live REPL, auto-stubs, no COM-port locks. Powered by mpremote.",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "publisher": "markpekar",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -90,6 +90,12 @@
         "category": "MPyFlow",
         "title": "Open REPL Terminal — Launch interactive MicroPython console (stops running script)",
         "icon": "$(terminal)"
+      },
+      {
+        "command": "espMpremote.openPlotter",
+        "category": "MPyFlow",
+        "title": "Open Serial Plotter — Plot live numeric print() streams alongside REPL",
+        "icon": "$(graph-line)"
       },
       {
         "command": "espMpremote.runActiveFile",
@@ -260,6 +266,12 @@
         "category": "MPyFlow",
         "title": "Initialize MicroPython Project — Create starter files (boot.py, main.py, .mpyignore) & configure IntelliSense",
         "icon": "$(rocket)"
+      },
+      {
+        "command": "espMpremote.flashFirmware",
+        "category": "MPyFlow",
+        "title": "Flash MicroPython Firmware — Install or update MicroPython (ESP32, ESP8266, Pico)",
+        "icon": "$(flame)"
       }
     ],
     "snippets": [
@@ -366,14 +378,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "espMpremote.softReset",
+          "command": "espMpremote.openPlotter",
           "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice",
           "group": "navigation@2"
         },
         {
-          "command": "espMpremote.hardReset",
+          "command": "espMpremote.softReset",
           "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice",
           "group": "navigation@3"
+        },
+        {
+          "command": "espMpremote.hardReset",
+          "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice",
+          "group": "navigation@4"
         }
       ],
       "view/item/context": [
@@ -381,6 +398,11 @@
           "command": "espMpremote.refreshDevices",
           "when": "view == espMpremote.explorer && viewItem == section-devices",
           "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.flashFirmware",
+          "when": "view == espMpremote.explorer && viewItem == section-devices",
+          "group": "inline@2"
         },
         {
           "command": "espMpremote.connectDevice",
@@ -391,6 +413,11 @@
           "command": "espMpremote.disconnectDevice",
           "when": "view == espMpremote.explorer && viewItem == device-connected",
           "group": "inline@1"
+        },
+        {
+          "command": "espMpremote.flashFirmware",
+          "when": "view == espMpremote.explorer && (viewItem == device-offline || viewItem == device-connected)",
+          "group": "2_flash@1"
         },
         {
           "command": "espMpremote.newFile",

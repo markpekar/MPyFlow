@@ -40,7 +40,7 @@ async function main() {
   // 1. Default 'auto' mode installs universal micropython-stdlib-stubs initially
   console.log("\n=== [1] Creating/verifying local Python venv + universal MicroPython stubs (auto) ===");
   const env = await ensureManagedEnvironment({
-    basePython: "python",
+    basePython: process.platform === "win32" ? "python" : "python3",
     venvDir,
     typingsRootDir,
     stubsPackage: "auto",

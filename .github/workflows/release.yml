@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches package.json version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag version ($VERSION) does not match package.json version ($PKG_VERSION)"
+            exit 1
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "VSIX_FILE=mpyflow-${VERSION}.vsix" >> "$GITHUB_ENV"
+
+      - name: Install dependencies & run automated tests
+        run: |
+          npm ci
+          npm test
+
+      - name: Package VSIX
+        run: npx --yes @vscode/vsce package --out "$VSIX_FILE"
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const tag = process.env.TAG;
+          const version = process.env.VERSION;
+          const changelog = fs.existsSync("CHANGELOG.md")
+            ? fs.readFileSync("CHANGELOG.md", "utf-8")
+            : "";
+          const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const headerRe = new RegExp(`^##\\s+v?${escaped}(?:\\s|$)`);
+          const lines = changelog.split(/\r?\n/);
+          let start = -1;
+          let end = lines.length;
+          for (let i = 0; i < lines.length; i++) {
+            if (start < 0 && headerRe.test(lines[i])) {
+              start = i + 1;
+            } else if (start >= 0 && /^##\s+/.test(lines[i])) {
+              end = i;
+              break;
+            }
+          }
+          const section = start >= 0 ? lines.slice(start, end).join("\n").trim() : "";
+          const body = section || `Release ${tag}`;
+          const footer = [
+            "",
+            "---",
+            "### Install",
+            "- **VS Code Marketplace:** https://marketplace.visualstudio.com/items?itemName=markpekar.mpyflow",
+            "- **Open VSX (Cursor / Windsurf / VSCodium):** https://open-vsx.org/extension/markpekar/mpyflow",
+            `- **Offline / Manual:** Download \`${process.env.VSIX_FILE}\` below → *Extensions → \`...\` → Install from VSIX...*`,
+          ].join("\n");
+          fs.writeFileSync("release-notes.md", `${body}\n${footer}\n`, "utf-8");
+          EOF
+
+      - name: Publish to VS Code Marketplace (Trusted Publishing OIDC)
+        run: npx --yes @vscode/vsce publish --packagePath "$VSIX_FILE" --oidc
+
+      - name: Publish to Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::warning::OVSX_PAT secret is not configured; skipping Open VSX publish."
+            exit 0
+          fi
+          npx --yes ovsx publish "$VSIX_FILE" -p "$OVSX_PAT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$VSIX_FILE" --clobber
+          else
+            gh release create "$TAG" "$VSIX_FILE" --title "$TAG" --notes-file release-notes.md
+          fi
+          rm -f release-notes.md

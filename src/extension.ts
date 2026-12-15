@@ -5,6 +5,7 @@ import { registerDeviceCommands } from "./commands/deviceCommands";
 import { registerEnvCommands } from "./commands/envCommands";
 import { registerExecutionCommands } from "./commands/executionCommands";
 import { registerFileCommands } from "./commands/fileCommands";
+import { registerFlashCommands } from "./commands/flashCommands";
 import { registerProjectCommands } from "./commands/projectCommands";
 import { ConnectionController } from "./connection/ConnectionController";
 import { EnvController } from "./env/EnvController";
@@ -12,6 +13,7 @@ import { ExecutionController } from "./execution/ExecutionController";
 import { AutoUploadManager } from "./fs/AutoUploadManager";
 import { BoardCacheManager } from "./fs/BoardCacheManager";
 import { DeviceFileSystemProvider, MPREMOTE_FS_SCHEME } from "./fs/DeviceFileSystemProvider";
+import { PlotterPanel } from "./plotter/PlotterPanel";
 import { ExtensionLogger } from "./utils/ExtensionLogger";
 import { ExplorerTreeProvider } from "./views/ExplorerTreeProvider";
 
@@ -31,9 +33,12 @@ export function activate(context: vscode.ExtensionContext): void {
   let explorerProvider!: ExplorerTreeProvider;
   let envController!: EnvController;
 
+  const plotter = new PlotterPanel(bridge, logger);
+
   const execution = new ExecutionController(bridge, logger, {
     onRunningFileChange: (fileKey) => explorerProvider.setRunningFile(fileKey),
     onReconnected: () => explorerProvider.refreshViewOnly(),
+    onRunStarted: () => plotter.notifyRunStarted(),
   });
 
   const boardCache = new BoardCacheManager(context.globalStorageUri.fsPath, bridge, {
@@ -105,6 +110,10 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     },
     connection,
+    plotter,
+    vscode.commands.registerCommand("espMpremote.openPlotter", () => {
+      plotter.open();
+    }),
     boardCache.registerSaveListener(),
     autoUpload.registerSaveListener(),
     execution.registerTerminalCloseListener(),
@@ -138,6 +147,15 @@ export function activate(context: vscode.ExtensionContext): void {
       envController,
       explorerProvider,
       logger,
+    }),
+    ...registerFlashCommands({
+      context,
+      bridge,
+      logger,
+      explorerProvider,
+      connection,
+      execution,
+      envController,
     }),
     ...registerEnvCommands(envController)
   );

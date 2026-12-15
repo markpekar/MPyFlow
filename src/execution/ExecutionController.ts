@@ -29,6 +29,7 @@ export function isSerialPortDisconnectError(msg: string): boolean {
 export interface ExecutionControllerDeps {
   onRunningFileChange: (fileKey: string | null) => void;
   onReconnected: () => void;
+  onRunStarted?: () => void;
 }
 
 /**
@@ -253,6 +254,7 @@ export class ExecutionController {
 
       runPromise = (async () => {
         term.setExecRunning(true);
+        this.deps.onRunStarted?.();
         try {
           const { stdout, stderr } = await this.bridge.execCode(code, 0, softReset);
           const elapsed = Date.now() - start;

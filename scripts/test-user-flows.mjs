@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
+const { getVenvPythonPath } = require(path.join(rootDir, "dist", "env", "EnvironmentManager.js"));
+const venvPython = getVenvPythonPath(path.join(rootDir, ".venv"));
 
 process.on("uncaughtException", (e) => {
   console.error("UNCAUGHT EXCEPTION:", e);
@@ -40,6 +42,10 @@ let statusBarItem = { text: "", tooltip: "", command: "", show: () => {}, dispos
 const configOverrides = {};
 const quickPickQueue = [];
 let mockWorkspaceFolders = [{ name: "TestRepo", uri: { fsPath: tmpWs } }];
+let createdWebviews = [];
+let nextSaveDialogUri = null;
+let nextOpenDialogUris = undefined;
+let clipboardText = "";
 
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
@@ -93,6 +99,7 @@ Module._load = function (request, parent, isMain) {
       StatusBarAlignment: { Left: 1 },
       ProgressLocation: { Notification: 15 },
       ConfigurationTarget: { Global: 1 },
+      ViewColumn: { Beside: 2 },
       Disposable: class {
         constructor(fn) {
           this.dispose = fn;
@@ -105,6 +112,11 @@ Module._load = function (request, parent, isMain) {
       },
       env: {
         openExternal: async () => true,
+        clipboard: {
+          writeText: async (text) => {
+            clipboardText = String(text);
+          },
+        },
       },
       extensions: {
         getExtension: () => ({ id: "ms-python.python" }),
@@ -119,7 +131,7 @@ Module._load = function (request, parent, isMain) {
                 : k === "enableMockDevice"
                   ? true
                   : k === "pythonPath"
-                    ? path.join(rootDir, ".venv", "Scripts", "python.exe")
+                    ? venvPython
                     : d,
           update: async () => {},
         }),
@@ -169,6 +181,46 @@ Module._load = function (request, parent, isMain) {
           statusBarMessages.push(msg);
           return { dispose: () => {} };
         },
+        createWebviewPanel: (viewType, title) => {
+          const postedMessages = [];
+          const receiveListeners = [];
+          const disposeListeners = [];
+          let disposed = false;
+          const panel = {
+            viewType,
+            title,
+            postedMessages,
+            webview: {
+              html: "",
+              postMessage: async (msg) => {
+                postedMessages.push(msg);
+                return true;
+              },
+              onDidReceiveMessage: (fn) => {
+                receiveListeners.push(fn);
+                return { dispose: () => {} };
+              },
+            },
+            onDidDispose: (fn) => {
+              disposeListeners.push(fn);
+              return { dispose: () => {} };
+            },
+            reveal: () => {},
+            dispose: () => {
+              if (!disposed) {
+                disposed = true;
+                for (const fn of disposeListeners) fn();
+              }
+            },
+            _receive: (msg) => {
+              for (const fn of receiveListeners) fn(msg);
+            },
+          };
+          createdWebviews.push(panel);
+          return panel;
+        },
+        showSaveDialog: async () => nextSaveDialogUri,
+        showOpenDialog: async () => nextOpenDialogUris,
         createTerminal: (opts) => {
           const writes = [];
           opts.pty.onDidWrite((chunk) => writes.push(chunk));
@@ -910,6 +962,124 @@ async function run() {
     }
     console.log("[Flow 13] Init MicroPython Project & 15 Snippets validation OK");
 
+    // Flow 14: Live Serial Plotter (execOutput + replData, Pause, Export CSV, Clear, Dispose)
+    createdWebviews.length = 0;
+    await commands["espMpremote.openPlotter"]();
+    assert.equal(createdWebviews.length, 1, "Expected Plotter WebviewPanel to be created");
+    const plotterWebview = createdWebviews[0];
+    assert.ok(plotterWebview.webview.html.includes("plotCanvas"), "Expected plotCanvas in webview HTML");
+    plotterWebview._receive({ type: "ready" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      plotterWebview.postedMessages.some((m) => m.type === "init"),
+      "Expected init message on ready"
+    );
+
+    await commands["espMpremote.connectDevice"](mockDevice);
+    await fsProviders["mpremote"].writeFile(
+      { scheme: "mpremote", path: "/plotter_test.py" },
+      new TextEncoder().encode(
+        "print('sin: 0.5 cos: 0.866')\n" +
+          "_mock_bg_print(0.06, 'bg: 42.5\\r\\n')\n"
+      )
+    );
+    commands["espMpremote.refreshFiles"]();
+    const plotBoardItem = (await tree.getChildren(boardSection)).find(
+      (f) => f.label === "plotter_test.py"
+    );
+    assert.ok(plotBoardItem, "plotter_test.py should exist on mock board");
+    await commands["espMpremote.runTreeFile"](plotBoardItem);
+    await new Promise((r) => setTimeout(r, 180));
+
+    const sampleMsgs = plotterWebview.postedMessages.filter((m) => m.type === "samples");
+    const allSamples = sampleMsgs.flatMap((m) => m.samples || []);
+    assert.ok(
+      allSamples.some((s) => s.values?.sin === 0.5 && s.values?.cos === 0.866),
+      `Expected sin/cos sample from execOutput, got: ${JSON.stringify(allSamples)}`
+    );
+    assert.ok(
+      allSamples.some((s) => s.values?.bg === 42.5),
+      `Expected bg sample from replData, got: ${JSON.stringify(allSamples)}`
+    );
+
+    // Pause stops incoming samples
+    plotterWebview._receive({ type: "togglePause" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      plotterWebview.postedMessages.some((m) => m.type === "pauseState" && m.paused === true),
+      "Expected pauseState true"
+    );
+
+    // Copy demo script
+    plotterWebview._receive({ type: "copyDemo" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(clipboardText.includes("math.sin"), "Expected demo script copied to clipboard");
+
+    // Export CSV
+    const csvOutPath = path.join(tmpWs, "plotter-export.csv");
+    nextSaveDialogUri = { fsPath: csvOutPath, scheme: "file" };
+    plotterWebview._receive({ type: "exportCsv" });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(fs.existsSync(csvOutPath), "Expected CSV export file to be written");
+    const csvBody = fs.readFileSync(csvOutPath, "utf-8");
+    assert.ok(csvBody.includes("sin,cos,bg") && csvBody.includes("42.5"), `Unexpected CSV: ${csvBody}`);
+
+    // Clear resets buffer
+    plotterWebview._receive({ type: "clear" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      plotterWebview.postedMessages.some((m) => m.type === "cleared"),
+      "Expected cleared message"
+    );
+
+    plotterWebview.dispose();
+    await commands["espMpremote.softReset"]();
+    await commands["espMpremote.disconnectDevice"]();
+    console.log("[Flow 14] Live Serial Plotter (execOutput + replData, Pause, CSV, Clear) OK");
+
+    // Flow 15: Firmware Flasher command manifest & end-to-end UF2 drive flow
+    const flashPkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
+    assert.ok(
+      (flashPkg.contributes?.commands ?? []).some((c) => c.command === "espMpremote.flashFirmware"),
+      "package.json must register espMpremote.flashFirmware"
+    );
+    assert.ok(
+      (flashPkg.contributes?.menus?.["view/item/context"] ?? []).some(
+        (m) => m.command === "espMpremote.flashFirmware" && m.when?.includes("section-devices")
+      ),
+      "Devices header must expose inline flashFirmware button"
+    );
+
+    const mockUf2Drive = fs.mkdtempSync(path.join(os.tmpdir(), "esp-flow15-uf2-"));
+    const mockUf2SrcDir = fs.mkdtempSync(path.join(os.tmpdir(), "esp-flow15-src-"));
+    try {
+      fs.writeFileSync(
+        path.join(mockUf2Drive, "INFO_UF2.TXT"),
+        "UF2 Bootloader v3.0\nModel: Raspberry Pi Pico 2\nBoard-ID: RP2350\n",
+        "utf-8"
+      );
+      const localUf2 = path.join(mockUf2SrcDir, "RPI_PICO2-test.uf2");
+      fs.writeFileSync(localUf2, "MOCK_UF2_PAYLOAD", "utf-8");
+
+      nextOpenDialogUris = [{ fsPath: localUf2, scheme: "file" }];
+      nextWarningAnswer = "Flash UF2";
+      quickPickQueue.push(
+        (items) => items.find((i) => i.family === "rp2"),
+        (items) => items.find((i) => i.board?.id === "RPI_PICO2"),
+        (items) => items.find((i) => i.source === "local")
+      );
+      await commands["espMpremote.flashFirmware"]({ uf2Roots: [mockUf2Drive] });
+      const flashedFile = path.join(mockUf2Drive, "RPI_PICO2-test.uf2");
+      assert.ok(fs.existsSync(flashedFile), "UF2 firmware must be copied onto mock BOOTSEL drive");
+      assert.equal(fs.readFileSync(flashedFile, "utf-8"), "MOCK_UF2_PAYLOAD");
+    } finally {
+      nextOpenDialogUris = undefined;
+      nextWarningAnswer = "Delete";
+      fs.rmSync(mockUf2Drive, { recursive: true, force: true });
+      fs.rmSync(mockUf2SrcDir, { recursive: true, force: true });
+    }
+    console.log("[Flow 15] Firmware Flasher manifest & UF2 drive flow OK");
+
     // Flow 9: Graceful deactivate (no 'Channel has been closed' errors)
     for (const sub of ctx.subscriptions) {
       sub.dispose();
@@ -918,7 +1088,7 @@ async function run() {
     assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
     console.log("[Flow 9] Graceful deactivate with zero errors OK");
 
-    console.log("\nALL 13 USER-FLOW TESTS PASSED.");
+    console.log("\nALL 15 USER-FLOW TESTS PASSED.");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

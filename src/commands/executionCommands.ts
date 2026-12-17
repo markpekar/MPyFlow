@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { MpremoteBridge } from "../bridge/MpremoteBridge";
+import { MpremoteBridge, resolveMountedSubdirPath } from "../bridge/MpremoteBridge";
 import { ExecutionController, UartRecoveryCancelledError } from "../execution/ExecutionController";
 import { BoardCacheManager } from "../fs/BoardCacheManager";
 import { MPREMOTE_FS_SCHEME } from "../fs/DeviceFileSystemProvider";
@@ -42,7 +42,15 @@ export function registerExecutionCommands(deps: ExecutionCommandDeps): vscode.Di
           : uri.scheme === "file"
             ? `local:${uri.fsPath}`
             : null;
-      await execution.runCodeOnDevice(fileName, code, fileKey);
+      const sysPathPrepend =
+        !cachedRemote && uri.scheme === "file" && bridge.mountState.mounted
+          ? resolveMountedSubdirPath(
+              uri.fsPath,
+              bridge.mountState.localPath,
+              bridge.mountState.mountPoint
+            )
+          : undefined;
+      await execution.runCodeOnDevice(fileName, code, fileKey, false, undefined, sysPathPrepend);
     }),
 
     vscode.commands.registerCommand("espMpremote.runTreeFileDisabled", () => {
@@ -71,10 +79,18 @@ export function registerExecutionCommands(deps: ExecutionCommandDeps): vscode.Di
           let label: string;
           let fileKey: string;
           let softResetOverride: boolean | undefined;
+          let sysPathPrepend: string | undefined;
           if (item instanceof LocalFileTreeItem) {
             label = path.basename(item.fullPath);
             code = fs.readFileSync(item.fullPath, "utf-8");
             fileKey = `local:${item.fullPath}`;
+            if (bridge.mountState.mounted) {
+              sysPathPrepend = resolveMountedSubdirPath(
+                item.fullPath,
+                bridge.mountState.localPath,
+                bridge.mountState.mountPoint
+              );
+            }
           } else {
             label = item.entry.path;
             const softResetBeforeRun = vscode.workspace
@@ -95,7 +111,14 @@ export function registerExecutionCommands(deps: ExecutionCommandDeps): vscode.Di
             softResetOverride = false;
             fileKey = `board:${item.entry.path}`;
           }
-          await execution.runCodeOnDevice(label, code, fileKey, true, softResetOverride);
+          await execution.runCodeOnDevice(
+            label,
+            code,
+            fileKey,
+            true,
+            softResetOverride,
+            sysPathPrepend
+          );
         } catch (err) {
           if (err instanceof UartRecoveryCancelledError) {
             return;

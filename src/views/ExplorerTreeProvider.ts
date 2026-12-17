@@ -25,7 +25,8 @@ export class SectionTreeItem extends vscode.TreeItem {
     label: string,
     description?: string,
     collapsibleState: vscode.TreeItemCollapsibleState = vscode.TreeItemCollapsibleState.Expanded,
-    tooltip?: string
+    tooltip?: string,
+    iconColor?: vscode.ThemeColor
   ) {
     super(label, collapsibleState);
     this.description = description;
@@ -40,7 +41,7 @@ export class SectionTreeItem extends vscode.TreeItem {
     };
     const icon = iconMap[sectionId];
     if (icon) {
-      this.iconPath = new vscode.ThemeIcon(icon);
+      this.iconPath = new vscode.ThemeIcon(icon, iconColor);
     }
   }
 }
@@ -131,11 +132,17 @@ export class DeviceFileTreeItem extends vscode.TreeItem {
         : isUncachedWhileRunning
           ? `${entry.size} B • stops script`
           : `${entry.size} B`;
+    const isDeployablePy =
+      !entry.isDir && entry.name.toLowerCase().endsWith(".py") && entry.path !== "/main.py";
     this.contextValue = entry.isDir
       ? "device-dir"
       : isRunning
-        ? "device-file-running"
-        : "device-file";
+        ? isDeployablePy
+          ? "device-file-running-py"
+          : "device-file-running"
+        : isDeployablePy
+          ? "device-file-py"
+          : "device-file";
     this.iconPath = entry.isDir
       ? isUncachedWhileRunning
         ? new vscode.ThemeIcon("folder", new vscode.ThemeColor("disabledForeground"))
@@ -160,7 +167,8 @@ export class LocalFileTreeItem extends vscode.TreeItem {
   constructor(
     public readonly fullPath: string,
     public readonly isDir: boolean,
-    public readonly isRunning = false
+    public readonly isRunning = false,
+    public readonly isMountedRoot = false
   ) {
     super(
       path.basename(fullPath),
@@ -168,15 +176,23 @@ export class LocalFileTreeItem extends vscode.TreeItem {
     );
 
     this.resourceUri = vscode.Uri.file(fullPath);
-    this.tooltip = `${fullPath}${isRunning ? " — Running" : ""}`;
-    this.description = isRunning ? "● running" : undefined;
+    this.tooltip = `${fullPath}${isRunning ? " — Running" : ""}${
+      isMountedRoot ? "\nLive-mounted at /remote" : ""
+    }`;
+    this.description = isRunning
+      ? "● running"
+      : isMountedRoot
+        ? "mounted /remote"
+        : undefined;
     this.contextValue = isDir
       ? "local-dir"
       : isRunning
         ? "local-file-running"
         : "local-file";
     this.iconPath = isDir
-      ? new vscode.ThemeIcon("folder")
+      ? isMountedRoot
+        ? new vscode.ThemeIcon("folder", new vscode.ThemeColor("charts.green"))
+        : new vscode.ThemeIcon("folder")
       : isRunning
         ? new vscode.ThemeIcon("sync~spin", new vscode.ThemeColor("charts.green"))
         : new vscode.ThemeIcon("file");
@@ -255,6 +271,9 @@ export class ExplorerTreeProvider
         this._onDidChangeTreeData.fire();
       }
     });
+    this.bridge.on("mountState", () => {
+      this._onDidChangeTreeData.fire();
+    });
   }
 
   public setDeviceStats(stats: DeviceStats | null): void {
@@ -332,12 +351,32 @@ export class ExplorerTreeProvider
     if (element instanceof SectionTreeItem && element.sectionId === "project") {
       const connectedPort = this.bridge.currentPort;
       const wsFolders = vscode.workspace.workspaceFolders ?? [];
-      const repoDesc =
-        wsFolders.length === 0
+      const mountState = this.bridge.mountState;
+      const repoMounted = Boolean(connectedPort && mountState.mounted && mountState.localPath);
+      const autoUploadEnabled = vscode.workspace
+        .getConfiguration("espMpremote")
+        .get<boolean>("autoUploadOnSave", false);
+      const repoBaseDesc = repoMounted
+        ? `${path.basename(mountState.localPath!)} • mounted ${mountState.mountPoint || "/remote"}`
+        : wsFolders.length === 0
           ? "no folder open"
           : wsFolders.length === 1
             ? wsFolders[0].name
             : `${wsFolders.length} folders`;
+      const repoDesc = autoUploadEnabled ? `${repoBaseDesc} • auto-upload` : repoBaseDesc;
+      const repoTooltipLines: string[] = [];
+      if (repoMounted) {
+        repoTooltipLines.push(
+          `Live-mounted at ${mountState.mountPoint || "/remote"} -> ${mountState.localPath}`,
+          "Local sibling imports & file reads run directly from your workspace without copying to flash."
+        );
+      }
+      repoTooltipLines.push(
+        autoUploadEnabled
+          ? "Auto-upload on Save: ON (Ctrl+S uploads saved workspace files to board)"
+          : "Auto-upload on Save: OFF (click the sync toggle icon on Repository to enable)"
+      );
+      const repoTooltip = repoTooltipLines.join("\n");
       const boardStatsParts: string[] = [];
       const boardTooltipLines: string[] = [];
       if (connectedPort && this.deviceStats) {
@@ -380,7 +419,9 @@ export class ExplorerTreeProvider
           "repo",
           "Repository",
           repoDesc,
-          vscode.TreeItemCollapsibleState.Expanded
+          vscode.TreeItemCollapsibleState.Expanded,
+          repoTooltip,
+          repoMounted ? new vscode.ThemeColor("charts.green") : undefined
         ),
       ];
     }
@@ -417,7 +458,9 @@ export class ExplorerTreeProvider
       if (folders.length === 1) {
         return this.listLocalDirectory(folders[0].uri.fsPath);
       }
-      return folders.map((f) => new LocalFileTreeItem(f.uri.fsPath, true));
+      return folders.map(
+        (f) => new LocalFileTreeItem(f.uri.fsPath, true, false, this.isMountedPath(f.uri.fsPath))
+      );
     }
 
     // Project -> Repository -> subdirectory
@@ -579,12 +622,23 @@ export class ExplorerTreeProvider
         return new LocalFileTreeItem(
           fullPath,
           isDir,
-          !isDir && this.runningFileKey === `local:${fullPath}`
+          !isDir && this.runningFileKey === `local:${fullPath}`,
+          isDir && this.isMountedPath(fullPath)
         );
       });
     } catch {
       return [];
     }
+  }
+
+  private isMountedPath(candidatePath: string): boolean {
+    const ms = this.bridge.mountState;
+    if (!this.bridge.currentPort || !ms.mounted || !ms.localPath) {
+      return false;
+    }
+    const a = path.resolve(candidatePath);
+    const b = path.resolve(ms.localPath);
+    return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
   }
 
   public handleDrag(

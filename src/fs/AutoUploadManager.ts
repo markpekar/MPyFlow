@@ -45,6 +45,66 @@ export interface AutoUploadDeps {
 export class AutoUploadManager {
   constructor(private readonly deps: AutoUploadDeps) {}
 
+  public isEnabled(): boolean {
+    return vscode.workspace
+      .getConfiguration("espMpremote")
+      .get<boolean>("autoUploadOnSave", false);
+  }
+
+  public syncContext(): void {
+    void vscode.commands.executeCommand("setContext", "espMpremote.autoUploadOnSave", this.isEnabled());
+  }
+
+  public async setEnabled(enabled: boolean): Promise<boolean> {
+    const config = vscode.workspace.getConfiguration("espMpremote");
+    const inspected =
+      typeof config.inspect === "function"
+        ? config.inspect<boolean>("autoUploadOnSave")
+        : undefined;
+    const target =
+      inspected?.workspaceValue !== undefined && vscode.ConfigurationTarget?.Workspace !== undefined
+        ? vscode.ConfigurationTarget.Workspace
+        : vscode.ConfigurationTarget.Global;
+    await config.update("autoUploadOnSave", enabled, target);
+    this.syncContext();
+    this.deps.explorerProvider.refreshViewOnly();
+    this.deps.logger.log(`[auto-upload] Auto-upload on Save ${enabled ? "enabled" : "disabled"}`);
+    if (enabled) {
+      vscode.window.setStatusBarMessage(
+        "$(sync) Auto-upload on Save: ON (Ctrl+S uploads workspace files to board)",
+        4000
+      );
+    } else {
+      vscode.window.setStatusBarMessage("$(sync-ignored) Auto-upload on Save: OFF", 3000);
+    }
+    return enabled;
+  }
+
+  public async toggle(): Promise<boolean> {
+    return this.setEnabled(!this.isEnabled());
+  }
+
+  public registerConfigListener(): vscode.Disposable {
+    return vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("espMpremote.autoUploadOnSave")) {
+        this.syncContext();
+        this.deps.explorerProvider.refreshViewOnly();
+      }
+    });
+  }
+
+  public registerCommands(): vscode.Disposable[] {
+    return [
+      vscode.commands.registerCommand("espMpremote.enableAutoUploadOnSave", () =>
+        this.setEnabled(true)
+      ),
+      vscode.commands.registerCommand("espMpremote.disableAutoUploadOnSave", () =>
+        this.setEnabled(false)
+      ),
+      vscode.commands.registerCommand("espMpremote.toggleAutoUploadOnSave", () => this.toggle()),
+    ];
+  }
+
   public registerSaveListener(): vscode.Disposable {
     return vscode.workspace.onDidSaveTextDocument(async (doc) => {
       const enabled = vscode.workspace
@@ -82,6 +142,22 @@ export class AutoUploadManager {
 
       if (!bridge.currentPort) {
         return;
+      }
+
+      if (bridge.mountState.mounted && bridge.mountState.localPath) {
+        const resolvedFile = path.resolve(doc.uri.fsPath);
+        const resolvedMount = path.resolve(bridge.mountState.localPath);
+        const relMount =
+          process.platform === "win32"
+            ? path.relative(resolvedMount.toLowerCase(), resolvedFile.toLowerCase())
+            : path.relative(resolvedMount, resolvedFile);
+        if (relMount === "" || (!relMount.startsWith("..") && !path.isAbsolute(relMount))) {
+          vscode.window.setStatusBarMessage(
+            `$(remote) Saved locally (live-mounted at ${bridge.mountState.mountPoint} — flash write skipped)`,
+            2500
+          );
+          return;
+        }
       }
 
       const remotePath = `/${relPosix}`;

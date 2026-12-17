@@ -5,7 +5,9 @@ import {
   DeviceFileEntry,
   DeviceInfo,
   DeviceStats,
+  MipInstallOptions,
   MpremoteBridge,
+  resolveMountedSubdirPath,
   UART_INTERFERENCE_RPC_CODE,
 } from "../bridge/MpremoteBridge";
 import { syncProjectToBoard } from "../fs/ProjectSync";
@@ -65,16 +67,81 @@ export interface McpToolDeps {
   onDisconnected?: () => void;
   onBoardMutated?: () => void;
   onBoardPathRemoved?: (remotePath: string) => void;
+  onMountChanged?: () => void;
   log?: (msg: string) => void;
 }
 
-function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
-  const resolvedCandidate = path.resolve(candidatePath);
-  const resolvedRoot = path.resolve(rootDir);
+function resolveRealOrResolved(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    const parent = path.dirname(resolved);
+    if (parent && parent !== resolved) {
+      try {
+        return path.join(fs.realpathSync(parent), path.basename(resolved));
+      } catch {
+        return resolved;
+      }
+    }
+    return resolved;
+  }
+}
+
+export function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
+  const resolvedCandidate = resolveRealOrResolved(candidatePath);
+  const resolvedRoot = resolveRealOrResolved(rootDir);
   const a = process.platform === "win32" ? resolvedCandidate.toLowerCase() : resolvedCandidate;
   const b = process.platform === "win32" ? resolvedRoot.toLowerCase() : resolvedRoot;
   const rel = path.relative(b, a);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isDisallowedLocalOrPrivateHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return true;
+  }
+  if (/^127\./.test(host) || /^10\./.test(host) || /^169\.254\./.test(host) || /^192\.168\./.test(host)) {
+    return true;
+  }
+  const m172 = /^172\.(\d+)\./.exec(host);
+  if (m172) {
+    const octet = Number(m172[1]);
+    if (octet >= 16 && octet <= 31) {
+      return true;
+    }
+  }
+  return host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:");
+}
+
+function validateSafeMipUrl(rawUrl: string, fieldName: "package" | "index"): string | null {
+  if (!/^https:\/\//i.test(rawUrl)) {
+    return `Unsafe mip '${fieldName}': only https:// URLs are permitted.`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return `Invalid URL for mip '${fieldName}': ${rawUrl}`;
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    return `Unsafe mip '${fieldName}': only https:// URLs are permitted.`;
+  }
+  if (isDisallowedLocalOrPrivateHost(parsed.hostname)) {
+    return `Unsafe mip '${fieldName}': local or private network hosts are not permitted (${parsed.hostname}).`;
+  }
+  return null;
+}
+
+function isSameSerialPort(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 function normalizeBoardPath(rawPath: string): string {
@@ -144,7 +211,7 @@ export class McpToolRegistry {
       {
         name: "mpy_status",
         description:
-          "Inspect the current MicroPython board connection status, active port, running state, workspace roots, device info, and RAM/Flash telemetry.",
+          "Inspect the current MicroPython board connection status, active port, running state, workspace roots, mount state, device info, and RAM/Flash telemetry. Call this first instead of probing serial ports from shell.",
         inputSchema: {
           type: "object",
           properties: {},
@@ -169,7 +236,7 @@ export class McpToolRegistry {
       {
         name: "mpy_connect",
         description:
-          "Connect MPyFlow's persistent serial bridge to a MicroPython board (or auto-select when exactly one real USB serial board is present).",
+          "Connect MPyFlow's persistent serial bridge to a MicroPython board (or auto-select when exactly one real USB serial board is present). Reuses the existing connection without resetting or unmounting /remote if already connected to the same port.",
         inputSchema: {
           type: "object",
           properties: {
@@ -201,7 +268,7 @@ export class McpToolRegistry {
       {
         name: "mpy_run_code",
         description:
-          "Execute MicroPython code or a workspace/board file on the connected device and return stdout, stderr/traceback, elapsed time, and timeout status.",
+          "Execute MicroPython code or a workspace/board file on the connected device and return stdout, stderr/traceback, elapsed time, and timeout status. ALWAYS use this instead of shell mpremote/pyserial (which fail while MPyFlow holds the COM port); output mirrors live into the user's REPL terminal and Serial Plotter.",
         inputSchema: {
           type: "object",
           properties: {
@@ -375,6 +442,68 @@ export class McpToolRegistry {
           additionalProperties: false,
         },
       },
+      {
+        name: "mpy_mount_workspace",
+        description:
+          "Live-mount a local workspace directory onto /remote (mpremote mount) so MicroPython can import sibling modules and read local files without copying to flash. ALWAYS use this instead of shell 'mpremote mount' so the shared serial connection stays unlocked.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            workspacePath: {
+              type: "string",
+              description: "Optional directory inside an open workspace folder (defaults to the first workspace root).",
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "mpy_unmount_workspace",
+        description:
+          "Unmount the live-mounted local workspace (/remote) from the connected MicroPython board and restore CWD to '/'.",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "mpy_mip_install",
+        description:
+          "Install a MicroPython package or driver over USB into /lib (or a custom target directory) via mpremote mip — e.g. 'ssd1306', 'umqtt.simple', or 'github:user/repo/package.json'. No Wi-Fi required on the board. Use after ImportError to install missing libraries.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            package: {
+              type: "string",
+              description:
+                "Package name, pkg@version, or github:... URL (e.g. 'ssd1306', 'umqtt.simple').",
+            },
+            target: {
+              type: "string",
+              description: "Destination directory on board (defaults to '/lib').",
+            },
+            index: {
+              type: "string",
+              description: "Optional custom mip package index URL.",
+            },
+            mpy: {
+              type: "boolean",
+              description: "Prefer precompiled .mpy bytecode when available (default true).",
+            },
+            timeoutMs: {
+              type: "number",
+              description: "Installation timeout in milliseconds (5000..300000, default 120000).",
+            },
+            forceStop: {
+              type: "boolean",
+              description: "Interrupt any currently running script before installing (default false).",
+            },
+          },
+          required: ["package"],
+          additionalProperties: false,
+        },
+      },
     ];
   }
 
@@ -389,7 +518,7 @@ export class McpToolRegistry {
         case "mpy_connect":
           return await this.withBoardOpLock(() => this.handleConnect(args));
         case "mpy_disconnect":
-          return await this.withBoardOpLock(() => this.handleDisconnect());
+          return await this.handleDisconnect();
         case "mpy_run_code":
           return await this.withBoardOpLock(() => this.handleRunCode(args));
         case "mpy_read_repl":
@@ -408,6 +537,12 @@ export class McpToolRegistry {
           return await this.withBoardOpLock(() => this.handleDeleteFile(args));
         case "mpy_sync_project":
           return await this.withBoardOpLock(() => this.handleSyncProject(args));
+        case "mpy_mount_workspace":
+          return await this.withBoardOpLock(() => this.handleMountWorkspace(args));
+        case "mpy_unmount_workspace":
+          return await this.withBoardOpLock(() => this.handleUnmountWorkspace());
+        case "mpy_mip_install":
+          return await this.withBoardOpLock(() => this.handleMipInstall(args));
         default:
           return jsonResult({ error: `Unknown MCP tool '${name}'.` }, true);
       }
@@ -487,6 +622,7 @@ export class McpToolRegistry {
       port,
       isScriptRunning: running,
       workspaceRoots: this.deps.getWorkspaceRoots(),
+      mount: bridge.mountState ?? { mounted: false, localPath: null, mountPoint: "/remote" },
       ...(deviceInfo ? { deviceInfo } : {}),
       ...(stats ? { stats } : {}),
     });
@@ -501,7 +637,17 @@ export class McpToolRegistry {
 
   private async handleConnect(args: Record<string, unknown>): Promise<McpToolResult> {
     const forceStop = typeof args.forceStop === "boolean" ? args.forceStop : true;
+    const hasExplicitBaudrate =
+      typeof args.baudrate === "number" && Number.isFinite(args.baudrate) && args.baudrate > 0;
     let targetPort = typeof args.port === "string" ? args.port.trim() : "";
+
+    if (
+      !targetPort &&
+      this.deps.bridge.currentPort &&
+      this.deps.bridge.connectionState !== "offline"
+    ) {
+      targetPort = this.deps.bridge.currentPort;
+    }
 
     if (!targetPort) {
       const ports = await this.deps.bridge.listPorts(this.deps.getIncludeMockDevice());
@@ -526,6 +672,25 @@ export class McpToolRegistry {
       }
     }
 
+    if (
+      this.deps.bridge.currentPort &&
+      this.deps.bridge.connectionState !== "offline" &&
+      isSameSerialPort(this.deps.bridge.currentPort, targetPort) &&
+      !hasExplicitBaudrate
+    ) {
+      const blocked = await this.ensureAllScriptsStopped(forceStop, "reusing device connection");
+      if (blocked) {
+        return blocked;
+      }
+      const info = await this.deps.bridge.getDeviceInfo();
+      return jsonResult({
+        connected: true,
+        alreadyConnected: true,
+        info,
+        mount: this.deps.bridge.mountState ?? { mounted: false, localPath: null, mountPoint: "/remote" },
+      });
+    }
+
     if (this.deps.bridge.currentPort) {
       const blocked = await this.ensureAllScriptsStopped(forceStop, "switching device connection");
       if (blocked) {
@@ -533,10 +698,9 @@ export class McpToolRegistry {
       }
     }
 
-    const baudrate =
-      typeof args.baudrate === "number" && Number.isFinite(args.baudrate) && args.baudrate > 0
-        ? Math.floor(args.baudrate)
-        : this.deps.getDefaultBaudrate();
+    const baudrate = hasExplicitBaudrate
+      ? Math.floor(args.baudrate as number)
+      : this.deps.getDefaultBaudrate();
 
     await this.deps.bridge.connect(targetPort, baudrate);
     const info = await this.deps.bridge.getDeviceInfo();
@@ -545,12 +709,13 @@ export class McpToolRegistry {
   }
 
   private async handleDisconnect(): Promise<McpToolResult> {
+    const prevPort = this.deps.bridge.currentPort;
     if (this.isAnyScriptRunning()) {
       await this.stopMcpExec();
       await this.deps.stopRunningScript();
     }
-    const prevPort = this.deps.bridge.currentPort;
     await this.deps.bridge.disconnect();
+    this.mcpExecPromise = null;
     this.deps.onDisconnected?.();
     return jsonResult({ disconnected: true, previousPort: prevPort });
   }
@@ -579,7 +744,7 @@ export class McpToolRegistry {
   private async loadSourceForRun(
     codeArg: string | undefined,
     filePathArg: string | undefined
-  ): Promise<{ label: string; source: string } | { error: McpToolResult }> {
+  ): Promise<{ label: string; source: string; localFilePath?: string } | { error: McpToolResult }> {
     if (typeof codeArg === "string") {
       return { label: "<mcp-inline>", source: codeArg };
     }
@@ -616,7 +781,7 @@ export class McpToolRegistry {
     }
 
     const source = fs.readFileSync(resolved, "utf-8");
-    return { label: path.basename(resolved), source };
+    return { label: path.basename(resolved), source, localFilePath: resolved };
   }
 
   private async handleRunCode(args: Record<string, unknown>): Promise<McpToolResult> {
@@ -661,6 +826,15 @@ export class McpToolRegistry {
       return jsonResult({ error: "Device disconnected before execution started." }, true);
     }
 
+    const sysPathPrepend =
+      loaded.localFilePath && bridge.mountState?.mounted
+        ? resolveMountedSubdirPath(
+            loaded.localFilePath,
+            bridge.mountState.localPath,
+            bridge.mountState.mountPoint
+          )
+        : undefined;
+
     const executeAttempt = async (useSoftReset: boolean): Promise<McpToolResult> => {
       let streamedStdout = "";
       let streamedTruncated = false;
@@ -679,7 +853,7 @@ export class McpToolRegistry {
       this.deps.onRunStart?.(loaded.label, runPort);
       bridge.on("execOutput", onExecOutput);
 
-      const execPromise = bridge.execCode(loaded.source, 0, useSoftReset);
+      const execPromise = bridge.execCode(loaded.source, 0, useSoftReset, sysPathPrepend);
       this.mcpExecPromise = execPromise;
 
       const cleanup = (): void => {
@@ -763,8 +937,73 @@ export class McpToolRegistry {
           ),
           sleep(2500).then(() => ({ kind: "stuck" as const })),
         ]);
-        cleanup();
         const elapsedMs = Date.now() - start;
+        if (settled.kind === "stuck") {
+          if (!finished) {
+            finished = true;
+            bridge.off("execOutput", onExecOutput);
+          }
+          // Keep mcpExecPromise set until the underlying execPromise actually settles,
+          // because the Python serial worker is still blocked inside exec/run.
+          void execPromise.then(
+            (res) => {
+              if (this.mcpExecPromise === execPromise) {
+                this.mcpExecPromise = null;
+              }
+              const doneOut = capOutputTail(res.stdout || streamedStdout);
+              const doneErr = capOutputTail(res.stderr || "");
+              this.deps.onRunEnd?.({
+                label: loaded.label,
+                stdout: doneOut.text,
+                stderr: doneErr.text,
+                elapsedMs: Date.now() - start,
+                timedOut: false,
+                interrupted: true,
+                stillRunning: false,
+              });
+            },
+            () => {
+              if (this.mcpExecPromise === execPromise) {
+                this.mcpExecPromise = null;
+              }
+              const doneOut = capOutputTail(streamedStdout);
+              this.deps.onRunEnd?.({
+                label: loaded.label,
+                stdout: doneOut.text,
+                stderr: "",
+                elapsedMs: Date.now() - start,
+                timedOut: false,
+                interrupted: true,
+                stillRunning: false,
+              });
+            }
+          );
+          const cappedOut = capOutputTail(streamedStdout);
+          this.deps.onRunEnd?.({
+            label: loaded.label,
+            stdout: cappedOut.text,
+            stderr: "",
+            elapsedMs,
+            timedOut: true,
+            interrupted: false,
+            stillRunning: true,
+          });
+          return jsonResult({
+            ok: false,
+            port: runPort,
+            label: loaded.label,
+            elapsedMs,
+            timedOut: true,
+            interrupted: false,
+            stillRunning: true,
+            hasTraceback: false,
+            stdout: cappedOut.text,
+            stderr: "",
+            ...(cappedOut.truncated || streamedTruncated ? { stdoutTruncated: true } : {}),
+            note: "Ctrl+C did not stop the board within 2500ms; the serial worker is still busy. Call mpy_disconnect to force-recover the connection.",
+          });
+        }
+        cleanup();
         const rawOut =
           settled.kind === "done" ? settled.res.stdout || streamedStdout : streamedStdout;
         const rawErr = settled.kind === "done" ? settled.res.stderr || "" : "";
@@ -1069,5 +1308,118 @@ export class McpToolRegistry {
       transferred: stats.transferred,
       skipped: stats.skipped,
     });
+  }
+
+  private async handleMountWorkspace(args: Record<string, unknown>): Promise<McpToolResult> {
+    const blocked = this.ensureConnectedIdle("mounting workspace");
+    if (blocked) {
+      return blocked;
+    }
+    const roots = this.deps.getWorkspaceRoots();
+    if (roots.length === 0) {
+      return jsonResult({ error: "No local workspace folder is open." }, true);
+    }
+
+    let targetRoot = roots[0];
+    if (typeof args.workspacePath === "string" && args.workspacePath.trim()) {
+      const requested = path.resolve(args.workspacePath.trim());
+      if (!roots.some((r) => isPathInsideRoot(requested, r))) {
+        return jsonResult(
+          {
+            error: `Access denied: '${args.workspacePath}' is outside open workspace folders.`,
+            workspaceRoots: roots,
+          },
+          true
+        );
+      }
+      if (!fs.existsSync(requested) || !fs.statSync(requested).isDirectory()) {
+        return jsonResult({ error: `Workspace directory not found: ${requested}` }, true);
+      }
+      targetRoot = requested;
+    }
+
+    const mountState = await this.deps.bridge.mountWorkspace(targetRoot);
+    this.deps.onMountChanged?.();
+    return jsonResult({ ok: true, ...mountState });
+  }
+
+  private async handleUnmountWorkspace(): Promise<McpToolResult> {
+    const blocked = this.ensureConnectedIdle("unmounting workspace");
+    if (blocked) {
+      return blocked;
+    }
+    const mountState = await this.deps.bridge.unmountWorkspace();
+    this.deps.onMountChanged?.();
+    return jsonResult({ ok: true, ...mountState });
+  }
+
+  private async handleMipInstall(args: Record<string, unknown>): Promise<McpToolResult> {
+    const forceStop = args.forceStop === true;
+    if (forceStop && this.deps.bridge.currentPort) {
+      const stopErr = await this.ensureAllScriptsStopped(true, "installing a mip package");
+      if (stopErr) {
+        return stopErr;
+      }
+    }
+
+    const blocked = this.ensureConnectedIdle("installing a mip package");
+    if (blocked) {
+      return blocked;
+    }
+
+    if (typeof args.package !== "string" || !args.package.trim()) {
+      return jsonResult({ error: "'package' is required." }, true);
+    }
+    const pkg = args.package.trim();
+    if (pkg.includes("://") || /^(?!github:|gitlab:)[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(pkg)) {
+      const pkgErr = validateSafeMipUrl(pkg, "package");
+      if (pkgErr) {
+        return jsonResult({ error: pkgErr }, true);
+      }
+    }
+
+    const options: MipInstallOptions = {};
+    if (typeof args.target === "string" && args.target.trim()) {
+      options.target = normalizeBoardPath(args.target);
+    }
+    if (typeof args.index === "string" && args.index.trim()) {
+      const idx = args.index.trim();
+      const idxErr = validateSafeMipUrl(idx, "index");
+      if (idxErr) {
+        return jsonResult({ error: idxErr }, true);
+      }
+      options.index = idx;
+    }
+    if (typeof args.mpy === "boolean") {
+      options.mpy = args.mpy;
+    }
+
+    const rawTimeout =
+      typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+        ? Math.floor(args.timeoutMs)
+        : 120000;
+    const timeoutMs = Math.min(300000, Math.max(5000, rawTimeout));
+
+    const outputLines: string[] = [];
+    const onMipOutput = (line: string): void => {
+      if (outputLines.length < 200) {
+        outputLines.push(line);
+      }
+      this.deps.log?.(`[mcp mip] ${line}`);
+    };
+
+    this.deps.bridge.on("mipOutput", onMipOutput);
+    try {
+      const res = await this.deps.bridge.mipInstall(pkg, options, timeoutMs);
+      this.deps.onBoardMutated?.();
+      return jsonResult({
+        ok: res.ok,
+        package: res.package,
+        target: res.target,
+        output: outputLines,
+      });
+    } finally {
+      this.deps.bridge.off("mipOutput", onMipOutput);
+    }
   }
 }

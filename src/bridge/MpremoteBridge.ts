@@ -1,5 +1,6 @@
 import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import * as path from "node:path";
 import * as readline from "node:readline";
 
 export const UART_INTERFERENCE_RPC_CODE = -32010;
@@ -66,6 +67,38 @@ export interface DeviceStateEvent {
   unexpected?: boolean;
 }
 
+export interface MountState {
+  mounted: boolean;
+  localPath: string | null;
+  mountPoint: string;
+}
+
+export function resolveMountedSubdirPath(
+  localFilePath: string,
+  mountedLocalPath: string | null,
+  mountPoint = "/remote"
+): string | undefined {
+  if (!mountedLocalPath || !localFilePath) {
+    return undefined;
+  }
+  const fileDir = path.dirname(path.resolve(localFilePath));
+  const mountRoot = path.resolve(mountedLocalPath);
+  const rel =
+    process.platform === "win32"
+      ? path.relative(mountRoot.toLowerCase(), fileDir.toLowerCase())
+      : path.relative(mountRoot, fileDir);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return undefined;
+  }
+  const relOriginal = path.relative(mountRoot, fileDir);
+  const posixRel = relOriginal.split(path.sep).filter(Boolean).join("/");
+  if (!posixRel) {
+    return undefined;
+  }
+  const baseMount = mountPoint.replace(/\/+$/, "") || "/remote";
+  return `${baseMount}/${posixRel}`;
+}
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
@@ -83,6 +116,11 @@ export class MpremoteBridge extends EventEmitter {
   private pending = new Map<number, PendingRequest>();
   private state: DeviceConnectionState = "offline";
   private connectedPort: string | null = null;
+  private _mountState: MountState = {
+    mounted: false,
+    localPath: null,
+    mountPoint: "/remote",
+  };
 
   private pythonPath: string;
   private readonly bridgeScriptPath: string;
@@ -97,11 +135,11 @@ export class MpremoteBridge extends EventEmitter {
     this.pythonPath = pythonPath;
   }
 
-  public restart(newPythonPath?: string): void {
+  public restart(newPythonPath?: string, reason?: string): void {
     if (newPythonPath) {
       this.pythonPath = newPythonPath;
     }
-    this.dispose();
+    this.dispose(reason);
     this.start();
   }
 
@@ -111,6 +149,21 @@ export class MpremoteBridge extends EventEmitter {
 
   public get currentPort(): string | null {
     return this.connectedPort;
+  }
+
+  public get mountState(): MountState {
+    return { ...this._mountState };
+  }
+
+  private resetMountStateIfMounted(): void {
+    if (this._mountState.mounted || this._mountState.localPath !== null) {
+      this._mountState = {
+        mounted: false,
+        localPath: null,
+        mountPoint: "/remote",
+      };
+      this.emit("mountState", this.mountState);
+    }
   }
 
   public get isRunning(): boolean {
@@ -155,6 +208,7 @@ export class MpremoteBridge extends EventEmitter {
       this.proc = null;
       this.state = "offline";
       this.connectedPort = null;
+      this.resetMountStateIfMounted();
       this.emit("deviceState", { state: "offline", port: null } satisfies DeviceStateEvent);
       this.rejectAllPending(new Error(`Python sidecar exited unexpectedly (code=${code})`));
       this.emit("exit", { code, signal });
@@ -230,6 +284,9 @@ export class MpremoteBridge extends EventEmitter {
       const prevPort = this.connectedPort;
       this.state = nextState;
       this.connectedPort = nextState === "offline" ? null : nextPort;
+      if (nextState === "offline") {
+        this.resetMountStateIfMounted();
+      }
       if (prevState !== this.state || prevPort !== this.connectedPort || unexpected) {
         this.emit("deviceState", {
           state: this.state,
@@ -237,6 +294,17 @@ export class MpremoteBridge extends EventEmitter {
           unexpected,
         } satisfies DeviceStateEvent);
       }
+      return;
+    }
+
+    if (msg.method === "mount/state" && msg.params) {
+      this._mountState = {
+        mounted: Boolean(msg.params.mounted),
+        localPath: (msg.params.localPath as string | null) ?? null,
+        mountPoint:
+          typeof msg.params.mountPoint === "string" ? msg.params.mountPoint : "/remote",
+      };
+      this.emit("mountState", this.mountState);
     }
   }
 
@@ -305,10 +373,45 @@ export class MpremoteBridge extends EventEmitter {
     return res;
   }
 
-  public async disconnect(): Promise<void> {
-    await this.request("device/disconnect");
-    this.connectedPort = null;
-    this.state = "offline";
+  public async disconnect(timeoutMs = 5000): Promise<void> {
+    if (!this.proc) {
+      const wasConnected = this.connectedPort !== null || this.state !== "offline";
+      this.connectedPort = null;
+      this.state = "offline";
+      this.resetMountStateIfMounted();
+      if (wasConnected) {
+        this.emit("deviceState", { state: "offline", port: null } satisfies DeviceStateEvent);
+      }
+      return;
+    }
+    try {
+      const res = await this.request<{ disconnected?: boolean; workerStuck?: boolean }>(
+        "device/disconnect",
+        {},
+        timeoutMs
+      );
+      const wasConnected = this.connectedPort !== null || this.state !== "offline";
+      this.connectedPort = null;
+      this.state = "offline";
+      this.resetMountStateIfMounted();
+      if (wasConnected) {
+        this.emit("deviceState", { state: "offline", port: null } satisfies DeviceStateEvent);
+      }
+      if (res?.workerStuck) {
+        this.emit(
+          "log",
+          "[bridge] Sidecar worker remained stuck after disconnect; restarting sidecar to release serial port."
+        );
+        this.restart(undefined, "Disconnected (restarted sidecar to recover stuck serial worker)");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.emit(
+        "log",
+        `[bridge] Graceful disconnect failed (${msg}); force-restarting sidecar to release serial port.`
+      );
+      this.restart(undefined, "Disconnected (restarted sidecar after disconnect timeout)");
+    }
   }
 
   public getDeviceInfo(): Promise<DeviceInfo> {
@@ -363,13 +466,52 @@ export class MpremoteBridge extends EventEmitter {
   public execCode(
     code: string,
     timeoutMs = 0,
-    softReset = false
+    softReset = false,
+    sysPathPrepend?: string
   ): Promise<{ stdout: string; stderr: string }> {
-    return this.request<{ stdout: string; stderr: string }>(
-      "exec/run",
-      { code, softReset },
+    const params: Record<string, unknown> = { code, softReset };
+    if (sysPathPrepend) {
+      params.sysPathPrepend = sysPathPrepend;
+    }
+    return this.request<{ stdout: string; stderr: string }>("exec/run", params, timeoutMs);
+  }
+
+  public async mountWorkspace(
+    localPath: string,
+    unsafeLinks = false,
+    timeoutMs = 20000
+  ): Promise<MountState> {
+    const res = await this.request<MountState>(
+      "mount/start",
+      { path: localPath, unsafeLinks },
       timeoutMs
     );
+    this._mountState = {
+      mounted: Boolean(res.mounted),
+      localPath: res.localPath ?? null,
+      mountPoint: res.mountPoint || "/remote",
+    };
+    return this.mountState;
+  }
+
+  public async unmountWorkspace(timeoutMs = 15000): Promise<MountState> {
+    const res = await this.request<MountState>("mount/stop", {}, timeoutMs);
+    this._mountState = {
+      mounted: Boolean(res.mounted),
+      localPath: res.localPath ?? null,
+      mountPoint: res.mountPoint || "/remote",
+    };
+    return this.mountState;
+  }
+
+  public async getMountStatus(): Promise<MountState> {
+    const res = await this.request<MountState>("mount/status");
+    this._mountState = {
+      mounted: Boolean(res.mounted),
+      localPath: res.localPath ?? null,
+      mountPoint: res.mountPoint || "/remote",
+    };
+    return this.mountState;
   }
 
   public mipInstall(
@@ -406,16 +548,17 @@ export class MpremoteBridge extends EventEmitter {
     this.notify("repl/write", { data });
   }
 
-  public dispose(): void {
+  public dispose(reason = "Bridge disposed"): void {
     const proc = this.proc;
     const wasConnected = this.connectedPort !== null || this.state !== "offline";
     this.proc = null;
     this.state = "offline";
     this.connectedPort = null;
+    this.resetMountStateIfMounted();
     if (wasConnected) {
       this.emit("deviceState", { state: "offline", port: null } satisfies DeviceStateEvent);
     }
-    this.rejectAllPending(new Error("Bridge disposed"));
+    this.rejectAllPending(new Error(reason));
     if (proc) {
       try {
         proc.stdin.end();

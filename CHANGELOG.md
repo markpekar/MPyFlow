@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0
+
+- **Live Workspace Mount (`/remote`) & Smart `ImportError`/`ENOENT` Hints (`python/bridge.py`, `src/execution/MountHintHelper.ts`):**
+  - Added live local workspace mounting onto `/remote` via `mpremote mount` in `python/bridge.py`, `MpremoteBridge`, and `ExplorerTreeProvider` (`mounted /remote` green indicator), with automatic remount across soft resets and flash-write guards on `/remote`.
+  - Added `espMpremote.autoMountOnConnect` and `espMpremote.autoMountOnRun`, plus smart **Mount Workspace & Re-run** and **Always Auto-Mount** prompts in `MountHintHelper` / `ExecutionController` when a local `Repository` script hits `ImportError` or `ENOENT`.
+- **Built-in MCP Server Upgrades (16 Tools, Codex & Claude Code 1-Click DX, Security Hardening):**
+  - Added 3 new MCP tools in `src/mcp/McpTools.ts`: `mpy_mount_workspace`, `mpy_unmount_workspace`, and `mpy_mip_install` (install missing MicroPython libraries over USB on `ImportError`).
+  - Added OpenAI Codex (`~/.codex/config.toml`) zero-dependency surgical TOML upsert/remove and CLI one-liner copy (`claude mcp add` / `codex mcp add`) in `src/mcp/McpConfigWriter.ts` & `src/mcp/McpController.ts`, prioritized Claude Code, OpenAI Codex, VS Code Copilot, and Antigravity in QuickPick, and added agent restart guidance.
+  - Strengthened MCP `initialize` instructions (`src/mcp/McpHttpServer.ts`) and tool descriptions to prevent shell `mpremote`/`pyserial` port conflicts, made `mpy_connect` idempotent (preserving `/remote` mount), and hardened HTTP/filesystem security (`Origin: null` `403`, `Content-Type: application/json` `415`, `MAX_MCP_SESSIONS = 100`, symlink/junction workspace escape guards).
+- **1-Click Deploy as `main.py`, Interactive Sync Preview & Auto-Upload Toggle:**
+  - Added `espMpremote.deployAsMain` across Repository, On Board, Explorer, and Editor context menus (`src/commands/fileCommands.ts`, `src/views/ExplorerTreeProvider.ts`) with **Deploy as main.py** and **Deploy & Soft Reset** options.
+  - Added interactive sync preview (`planSyncProjectToBoard` / `planSyncBoardToProject` in `src/fs/ProjectSync.ts`) before uploading or downloading changed project files.
+  - Added inline **Auto-Upload on Save** toggle on the **Repository** header (`src/fs/AutoUploadManager.ts`, `media/auto-upload-on.svg`) that safely skips while `/remote` is live-mounted.
+- **AI-Ready Positioning, Dual Demo GIFs & Tests:**
+  - Updated Marketplace `displayName`, `description`, `keywords` (`package.json`), and `README.md` with new `media/ai-demo.gif` (Hero) and updated `media/recording.gif` (Core IDE).
+  - Excluded `.gemini/**` in `.vscodeignore`.
+  - Expanded automated tests (`scripts/test-bridge.mjs`, `scripts/test-mcp.mjs`, and Flow 17 in `scripts/test-user-flows.mjs`).
+
 ## 0.3.0
 
 - **Built-in Zero-Dependency MCP Server for AI Agents & LLMs (`src/mcp/`):**

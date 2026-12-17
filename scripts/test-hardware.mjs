@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -254,10 +255,46 @@ async function main() {
   );
   assert.ok(afterFlashCheckFiles.length > 0, "Expected existing board files to remain intact");
 
+  // 17. Mount Workspace Live (/remote) on real MicroPython hardware
+  const tmpHwMount = fs.mkdtempSync(path.join(os.tmpdir(), "mpyflow-hw-mount-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpHwMount, "hw_mount_mod.py"),
+      "VAL = 'HW_MOUNT_V1'\ndef info():\n    return VAL\n",
+      "utf-8"
+    );
+    const ms1 = await b.mountWorkspace(tmpHwMount);
+    assert.equal(ms1.mounted, true);
+
+    const hwMountRun1 = await b.execCode("import hw_mount_mod\nprint('MOUNT1:', hw_mount_mod.info())", 10000, false);
+    assert.equal(hwMountRun1.stderr, "", `Unexpected mount stderr: ${hwMountRun1.stderr}`);
+    assert.ok(hwMountRun1.stdout.includes("MOUNT1: HW_MOUNT_V1"));
+
+    // Edit file on host PC + softReset=true remounts and reloads immediately
+    fs.writeFileSync(
+      path.join(tmpHwMount, "hw_mount_mod.py"),
+      "VAL = 'HW_MOUNT_V2'\ndef info():\n    return VAL\n",
+      "utf-8"
+    );
+    const hwMountRun2 = await b.execCode("import hw_mount_mod\nprint('MOUNT2:', hw_mount_mod.info())", 10000, true);
+    assert.equal(hwMountRun2.stderr, "", `Unexpected remount stderr: ${hwMountRun2.stderr}`);
+    assert.ok(hwMountRun2.stdout.includes("MOUNT2: HW_MOUNT_V2"));
+
+    // Verify /remote is filtered out from board flash listing
+    const lsDuringMount = await b.listDir("/");
+    assert.ok(!lsDuringMount.some((e) => e.name === "remote"), "/remote must be hidden from flash listing");
+
+    const ms2 = await b.unmountWorkspace();
+    assert.equal(ms2.mounted, false);
+    console.log(`[17] Live Mount Workspace (/remote) + softReset reload on ${targetPort} OK`);
+  } finally {
+    fs.rmSync(tmpHwMount, { recursive: true, force: true });
+  }
+
   await b.disconnect();
   b.dispose();
   console.log(
-    `\nALL 16 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
+    `\nALL 17 REAL HARDWARE TESTS ON ${targetPort} PASSED in ${(performance.now() - t0).toFixed(0)} ms!`
   );
 }
 

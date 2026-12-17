@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { McpToolRegistry } from "./McpTools";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_MCP_SESSIONS = 100;
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 
@@ -24,8 +25,8 @@ export function isAllowedLocalOriginHeader(originHeader: string | undefined): bo
     return true;
   }
   const trimmed = originHeader.trim();
-  if (trimmed === "null") {
-    return true;
+  if (!trimmed || trimmed.toLowerCase() === "null") {
+    return false;
   }
   return LOCAL_ORIGIN_RE.test(trimmed);
 }
@@ -295,6 +296,20 @@ export class McpHttpServer {
       return;
     }
 
+    const contentType = (this.getHeaderString(req, "content-type") || "").toLowerCase();
+    const mimeType = contentType.split(";")[0].trim();
+    if (mimeType !== "application/json") {
+      this.sendJson(res, 415, {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: "Unsupported Media Type: Content-Type must be application/json.",
+        },
+      });
+      return;
+    }
+
     let rawBody: string;
     try {
       rawBody = await this.readRequestBody(req);
@@ -437,6 +452,13 @@ export class McpHttpServer {
           ? requested
           : DEFAULT_PROTOCOL_VERSION;
         const sessionId = crypto.randomUUID();
+        if (this.sessions.size >= MAX_MCP_SESSIONS) {
+          const oldest = this.sessions.values().next().value;
+          if (oldest) {
+            this.sessions.delete(oldest);
+            this.sessionProtocols.delete(oldest);
+          }
+        }
         this.sessions.add(sessionId);
         this.sessionProtocols.set(sessionId, protocolVersion);
         return {
@@ -454,7 +476,7 @@ export class McpHttpServer {
               version: this.options.serverVersion,
             },
             instructions:
-              "MPyFlow MicroPython hardware bridge. Call mpy_status first to check the connected board, mpy_run_code to execute code/files and inspect stdout/tracebacks, and mpy_read_repl for live background output.",
+              "MPyFlow MicroPython hardware bridge. ALWAYS use these mpy_* MCP tools for all MicroPython board operations — NEVER run mpremote, ampy, rshell, or pyserial in shell because MPyFlow holds the shared persistent serial connection (shell commands will fail with COM-port locked / PermissionError). Workflow: call mpy_status first, mpy_mount_workspace to live-mount local multi-file imports onto /remote without flashing, mpy_run_code to execute code/files and inspect stdout/tracebacks (output mirrors live to the user's REPL and Serial Plotter), mpy_mip_install on ImportError for missing libraries, and mpy_read_repl for live background output.",
           },
         };
       }

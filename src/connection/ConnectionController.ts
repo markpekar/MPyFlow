@@ -30,12 +30,16 @@ export class ConnectionController implements vscode.Disposable {
   private initialized = false;
   private deviceInfo: DeviceInfo | null = null;
   private deviceStats: DeviceStats | null = null;
+  private lastMountedPath: string | null = null;
 
   private readonly onDeviceState = (ev: DeviceStateEvent): void => {
     if (ev.state === "offline") {
       this.deviceInfo = null;
       this.deviceStats = null;
       this.deps.onStatsUpdated?.(null);
+      if (!ev.unexpected) {
+        this.lastMountedPath = null;
+      }
     }
     this.updateStatusBar();
     if (ev.state === "offline" && ev.unexpected && ev.port) {
@@ -43,6 +47,17 @@ export class ConnectionController implements vscode.Disposable {
     } else if (ev.state !== "offline") {
       this.cancelReconnect();
     }
+  };
+
+  private readonly onMountState = (): void => {
+    const ms = this.bridge.mountState;
+    if (ms.mounted && ms.localPath) {
+      this.lastMountedPath = ms.localPath;
+    } else if (!ms.mounted && this.bridge.connectionState !== "offline") {
+      this.lastMountedPath = null;
+    }
+    this.syncMountContext();
+    this.updateStatusBar();
   };
 
   constructor(
@@ -88,9 +103,20 @@ export class ConnectionController implements vscode.Disposable {
     if (!this.initialized) {
       this.initialized = true;
       this.bridge.on("deviceState", this.onDeviceState);
+      this.bridge.on("mountState", this.onMountState);
     }
+    this.syncMountContext();
     this.updateStatusBar();
     this.statusBar.show();
+  }
+
+  public syncMountContext(): void {
+    const isMounted = Boolean(
+      this.bridge.currentPort &&
+        this.bridge.connectionState !== "offline" &&
+        this.bridge.mountState.mounted
+    );
+    void vscode.commands.executeCommand("setContext", "espMpremote.isWorkspaceMounted", isMounted);
   }
 
   public syncConnectedContext(): void {
@@ -98,6 +124,7 @@ export class ConnectionController implements vscode.Disposable {
       this.bridge.currentPort && this.bridge.connectionState !== "offline"
     );
     void vscode.commands.executeCommand("setContext", "espMpremote.hasConnectedDevice", isConnected);
+    this.syncMountContext();
     if (!isConnected) {
       this.deps.onDisconnected();
     }
@@ -119,12 +146,16 @@ export class ConnectionController implements vscode.Disposable {
       this.statusBar.tooltip = "Running operation on device";
     } else {
       const stats = this.deviceStats;
+      const mountState = this.bridge.mountState;
       const telemetryParts: string[] = [];
       if (stats?.ramFree !== null && stats?.ramFree !== undefined) {
         telemetryParts.push(`RAM ${formatBytesShort(stats.ramFree)}`);
       }
       if (stats?.flashFree !== null && stats?.flashFree !== undefined) {
         telemetryParts.push(`Flash ${formatBytesShort(stats.flashFree)}`);
+      }
+      if (mountState.mounted) {
+        telemetryParts.push(mountState.mountPoint || "/remote");
       }
       this.statusBar.text =
         telemetryParts.length > 0
@@ -134,6 +165,9 @@ export class ConnectionController implements vscode.Disposable {
       const tooltipLines: string[] = [];
       if (this.deviceInfo) {
         tooltipLines.push(`${this.deviceInfo.platform} (${this.deviceInfo.version})`);
+      }
+      if (mountState.mounted && mountState.localPath) {
+        tooltipLines.push(`Live mount: ${mountState.mountPoint} -> ${mountState.localPath}`);
       }
       if (stats) {
         if (stats.freqMhz !== null) {
@@ -190,6 +224,15 @@ export class ConnectionController implements vscode.Disposable {
         const info = await this.bridge.getDeviceInfo();
         this.setDeviceInfo(info);
         void this.refreshDeviceStats();
+        if (this.lastMountedPath) {
+          try {
+            await this.bridge.mountWorkspace(this.lastMountedPath);
+            this.logger.log(`[ext] Re-mounted ${this.lastMountedPath} at /remote`);
+          } catch (mountErr) {
+            const mountMsg = mountErr instanceof Error ? mountErr.message : String(mountErr);
+            this.logger.log(`[ext] Auto-remount failed after reconnect: ${mountMsg}`);
+          }
+        }
         this.logger.log(`[ext] Reconnected to ${port}`);
         this.deps.onReconnected();
       } catch (err) {
@@ -215,6 +258,7 @@ export class ConnectionController implements vscode.Disposable {
     this.cancelReconnect();
     if (this.initialized) {
       this.bridge.off("deviceState", this.onDeviceState);
+      this.bridge.off("mountState", this.onMountState);
       this.initialized = false;
     }
     this.statusBar.dispose();

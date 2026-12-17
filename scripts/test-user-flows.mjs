@@ -45,6 +45,8 @@ let activeTerminalListeners = [];
 let saveListeners = [];
 let createdTerminals = [];
 let outputLog = "";
+let infoMessages = [];
+const infoAnswerQueue = [];
 let errorMessages = [];
 let warningMessages = [];
 let statusBarMessages = [];
@@ -144,7 +146,10 @@ const mockVscode = {
                   : k === "pythonPath"
                     ? venvPython
                     : d,
-          update: async () => {},
+          update: async (k, v) => {
+            configOverrides[k] = v;
+          },
+          inspect: () => undefined,
         }),
         registerFileSystemProvider: (scheme, provider) => {
           fsProviders[scheme] = provider;
@@ -259,7 +264,13 @@ const mockVscode = {
           return items[0];
         },
         withProgress: async (_opts, fn) => fn({ report: () => {} }),
-        showInformationMessage: async () => undefined,
+        showInformationMessage: async (m, ...actions) => {
+          infoMessages.push({ message: m, actions });
+          if (infoAnswerQueue.length > 0) {
+            return infoAnswerQueue.shift();
+          }
+          return undefined;
+        },
         showWarningMessage: async (m) => {
           warningMessages.push(m);
           return nextWarningAnswer;
@@ -426,7 +437,7 @@ async function run() {
     assert.equal(contexts["espMpremote.isScriptRunning"], true, "Loop A should be running");
     const duringRun = await tree.getChildren(boardSection);
     const runningItem = duringRun.find((f) => f.label === "loop_a.py");
-    assert.equal(runningItem.contextValue, "device-file-running", "Loop A should be highlighted as running");
+    assert.equal(runningItem.contextValue, "device-file-running-py", "Loop A should be highlighted as running");
 
     // Click amber skip-forward on quick_b.py while loop_a.py is still running!
     outputLog = "";
@@ -1174,6 +1185,53 @@ async function run() {
       "MCP execution output must be mirrored into MPyFlow REPL terminal"
     );
 
+    // Verify QuickPick ordering (Claude Code, OpenAI Codex, Copilot, Antigravity ahead of Cursor/Windsurf)
+    let capturedMcpItems = [];
+    quickPickQueue.push((items) => {
+      capturedMcpItems = items;
+      return items.find((i) => i.actionKind === "copy-claude-cli");
+    });
+    await commands["espMpremote.configureMcp"]();
+    assert.equal(capturedMcpItems[0]?.target, "claude-workspace");
+    assert.equal(capturedMcpItems[1]?.target, "codex-global");
+    assert.equal(capturedMcpItems[2]?.actionKind, "copy-claude-cli");
+    assert.equal(capturedMcpItems[3]?.actionKind, "copy-codex-cli");
+    const idxVscode = capturedMcpItems.findIndex((i) => i.target === "vscode-workspace");
+    const idxAgy = capturedMcpItems.findIndex((i) => i.target === "antigravity-global");
+    const idxCursorWs = capturedMcpItems.findIndex((i) => i.target === "cursor-workspace");
+    const idxCursorGl = capturedMcpItems.findIndex((i) => i.target === "cursor-global");
+    const idxWindsurf = capturedMcpItems.findIndex((i) => i.target === "windsurf-global");
+    assert.ok(idxVscode > 3 && idxAgy > idxVscode);
+    assert.ok(idxAgy < idxCursorWs && idxCursorWs < idxCursorGl && idxCursorGl < idxWindsurf);
+    assert.equal(
+      clipboardText,
+      `claude mcp add --transport http mpyflow ${mcpEndpointUrl}`
+    );
+
+    quickPickQueue.push((items) => items.find((i) => i.actionKind === "copy-codex-cli"));
+    await commands["espMpremote.configureMcp"]();
+    assert.equal(
+      clipboardText,
+      `codex mcp add mpyflow --url ${mcpEndpointUrl}`
+    );
+
+    // Configure Claude Code workspace MCP config (.mcp.json) via command, then remove only 'mpyflow' entry
+    quickPickQueue.push((items) => items.find((i) => i.target === "claude-workspace"));
+    await commands["espMpremote.configureMcp"]();
+    const claudeMcpFile = path.join(tmpWs, ".mcp.json");
+    assert.ok(fs.existsSync(claudeMcpFile), ".mcp.json must be created by configureMcp");
+    const claudeMcpCfg = JSON.parse(fs.readFileSync(claudeMcpFile, "utf-8"));
+    assert.equal(claudeMcpCfg.mcpServers.mpyflow.type, "http");
+    assert.equal(claudeMcpCfg.mcpServers.mpyflow.url, mcpEndpointUrl);
+
+    quickPickQueue.push(
+      (items) => items.find((i) => i.actionKind === "remove"),
+      (items) => items.find((i) => i.target === "claude-workspace")
+    );
+    await commands["espMpremote.configureMcp"]();
+    const claudeMcpAfterRm = JSON.parse(fs.readFileSync(claudeMcpFile, "utf-8"));
+    assert.equal("mpyflow" in (claudeMcpAfterRm.mcpServers ?? {}), false);
+
     // Configure Cursor workspace MCP config via command, then remove only 'mpyflow' entry
     quickPickQueue.push((items) => items.find((i) => i.target === "cursor-workspace"));
     await commands["espMpremote.configureMcp"]();
@@ -1257,6 +1315,124 @@ async function run() {
     }
     console.log("[Flow 16] Embedded MCP server, live board run, UI/MCP handoff & proposed-API guard OK");
 
+    // Flow 17: Mount Workspace Live (/remote) — smart hints, Always Auto-Mount & auto-upload skip
+    await commands["espMpremote.connectDevice"](mockDevice);
+    assert.equal(contexts["espMpremote.hasConnectedDevice"], true);
+    assert.equal(contexts["espMpremote.isWorkspaceMounted"], false);
+
+    const bleModPath = path.join(tmpWs, "ble_advertising.py");
+    const bleAppPath = path.join(tmpWs, "ble_app.py");
+    const cfgJsonPath = path.join(tmpWs, "config.json");
+    const missingLibAppPath = path.join(tmpWs, "missing_lib_app.py");
+    const cfgReaderAppPath = path.join(tmpWs, "cfg_reader.py");
+    fs.writeFileSync(bleModPath, "NAME = 'FLOW17_V1'\n", "utf-8");
+    fs.writeFileSync(bleAppPath, "import ble_advertising\nprint('MOUNT_FLOW17:', ble_advertising.NAME)\n", "utf-8");
+    fs.writeFileSync(cfgJsonPath, '{"mode":"live"}\n', "utf-8");
+    fs.writeFileSync(missingLibAppPath, "import nonexistent_umqtt\n", "utf-8");
+    fs.writeFileSync(cfgReaderAppPath, "f = open('config.json')\nprint('CFG_LIVE:', f.read().strip())\nf.close()\n", "utf-8");
+
+    // 17a. Missing external library must NOT trigger mount toast (zero false positives)
+    infoMessages.length = 0;
+    activeEditor = {
+      document: {
+        uri: mockVscode.Uri.file(missingLibAppPath),
+        fileName: missingLibAppPath,
+        languageId: "python",
+        getText: () => fs.readFileSync(missingLibAppPath, "utf-8"),
+      },
+    };
+    await commands["espMpremote.runActiveFile"]();
+    assert.equal(
+      infoMessages.some((x) => x.actions.includes("Mount Workspace & Re-run")),
+      false,
+      "Must NOT show mount toast for missing external module"
+    );
+
+    // 17b. Running ble_app.py unmounted triggers smart toast; choosing "Always Auto-Mount" mounts, enables settings & re-runs
+    infoMessages.length = 0;
+    infoAnswerQueue.push("Always Auto-Mount");
+    activeEditor = {
+      document: {
+        uri: mockVscode.Uri.file(bleAppPath),
+        fileName: bleAppPath,
+        languageId: "python",
+        getText: () => fs.readFileSync(bleAppPath, "utf-8"),
+      },
+    };
+    const beforeHintLen = createdTerminals.flatMap((t) => t.writes).join("").length;
+    await commands["espMpremote.runActiveFile"]();
+    await waitFor(() =>
+      createdTerminals.flatMap((t) => t.writes).join("").slice(beforeHintLen).includes("MOUNT_FLOW17: FLOW17_V1")
+    );
+    const hintToast = infoMessages.find((x) => x.actions.includes("Mount Workspace & Re-run"));
+    assert.ok(hintToast, "Expected smart mount hint toast for local ble_advertising module");
+    assert.ok(hintToast.actions.includes("Always Auto-Mount"), "Expected Always Auto-Mount action button");
+    assert.equal(configOverrides["autoMountOnConnect"], true);
+    assert.equal(configOverrides["autoMountOnRun"], true);
+    assert.equal(contexts["espMpremote.isWorkspaceMounted"], true);
+    assert.ok(
+      statusBarItem.text.includes("/remote"),
+      `Expected /remote in Status Bar while mounted, got: ${statusBarItem.text}`
+    );
+    const projectSectionsMounted = await tree.getChildren(root[0]);
+    const repoSectionMounted = projectSectionsMounted.find((s) => s.sectionId === "repo");
+    assert.ok(
+      String(repoSectionMounted?.description || "").includes("mounted /remote"),
+      `Expected 'mounted /remote' in Repository description, got: ${repoSectionMounted?.description}`
+    );
+
+    // 17c. Unmount, then test ENOENT hint when autoMountOnRun is temporarily false
+    await commands["espMpremote.unmountWorkspace"]();
+    assert.equal(contexts["espMpremote.isWorkspaceMounted"], false);
+    configOverrides["autoMountOnRun"] = false;
+    infoMessages.length = 0;
+    activeEditor = {
+      document: {
+        uri: mockVscode.Uri.file(cfgReaderAppPath),
+        fileName: cfgReaderAppPath,
+        languageId: "python",
+        getText: () => fs.readFileSync(cfgReaderAppPath, "utf-8"),
+      },
+    };
+    await commands["espMpremote.runActiveFile"]();
+    const enoentToast = infoMessages.find((x) => x.actions.includes("Mount Workspace & Re-run"));
+    assert.ok(enoentToast && enoentToast.message.includes("config.json"), "Expected ENOENT mount hint for config.json");
+
+    // 17d. Enable autoMountOnRun = true -> running cfg_reader.py auto-mounts before execution and succeeds on first try
+    configOverrides["autoMountOnRun"] = true;
+    const beforeAutoRunLen = createdTerminals.flatMap((t) => t.writes).join("").length;
+    await commands["espMpremote.runActiveFile"]();
+    const afterAutoRunOut = createdTerminals.flatMap((t) => t.writes).join("").slice(beforeAutoRunLen);
+    assert.ok(
+      afterAutoRunOut.includes('CFG_LIVE: {"mode":"live"}'),
+      `Expected ENOENT script to succeed on first try with autoMountOnRun=true, got: ${afterAutoRunOut}`
+    );
+    assert.equal(contexts["espMpremote.isWorkspaceMounted"], true);
+    configOverrides["autoMountOnRun"] = false;
+    configOverrides["autoMountOnConnect"] = false;
+
+    // Confirm autoUploadOnSave skips flash writes while workspace is live-mounted
+    configOverrides["autoUploadOnSave"] = true;
+    const savedDoc = {
+      uri: mockVscode.Uri.file(bleModPath),
+      fileName: bleModPath,
+      getText: () => "NAME = 'FLOW17_V2'\n",
+    };
+    for (const listener of saveListeners) {
+      await listener(savedDoc);
+    }
+    assert.ok(
+      statusBarMessages.some((m) => m.includes("flash write skipped")),
+      `Expected auto-upload skip notice while mounted, got: ${JSON.stringify(statusBarMessages)}`
+    );
+    configOverrides["autoUploadOnSave"] = false;
+
+    await commands["espMpremote.unmountWorkspace"]();
+    assert.equal(contexts["espMpremote.isWorkspaceMounted"], false);
+    assert.ok(!statusBarItem.text.includes("/remote"));
+    await commands["espMpremote.disconnectDevice"]();
+    console.log("[Flow 17] Mount Workspace Live (/remote), smart ImportError/ENOENT hints, Always Auto-Mount & auto-upload skip OK");
+
     // Flow 9: Graceful deactivate (no 'Channel has been closed' errors)
     for (const sub of ctx.subscriptions) {
       sub.dispose();
@@ -1265,7 +1441,7 @@ async function run() {
     assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
     console.log("[Flow 9] Graceful deactivate with zero errors OK");
 
-    console.log("\nALL 16 USER-FLOW TESTS PASSED.");
+    console.log("\nALL 17 USER-FLOW TESTS PASSED.");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

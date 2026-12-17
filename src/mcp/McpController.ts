@@ -11,6 +11,8 @@ import { ReplTerminal } from "../terminal/ReplTerminal";
 import { ExtensionLogger } from "../utils/ExtensionLogger";
 import { ExplorerTreeProvider } from "../views/ExplorerTreeProvider";
 import {
+  buildClaudeCliCommand,
+  buildCodexCliCommand,
   buildStdioSnippet,
   McpIdeTarget,
   removeMcpConfigEntry,
@@ -147,6 +149,11 @@ export class McpController implements vscode.Disposable {
       onBoardPathRemoved: (remotePath) => {
         deps.boardCache.removeCachedPath(remotePath);
       },
+      onMountChanged: () => {
+        deps.connection.syncMountContext();
+        deps.connection.updateStatusBar();
+        deps.explorerProvider.refreshViewOnly();
+      },
       log: (msg) => deps.logger.log(msg),
     });
 
@@ -218,7 +225,7 @@ export class McpController implements vscode.Disposable {
 
   private getExtensionVersion(): string {
     const pkg = this.deps.context.extension?.packageJSON as { version?: unknown } | undefined;
-    return typeof pkg?.version === "string" ? pkg.version : "0.3.0";
+    return typeof pkg?.version === "string" ? pkg.version : "0.4.0";
   }
 
   private async startServer(): Promise<string | null> {
@@ -376,12 +383,54 @@ export class McpController implements vscode.Disposable {
     type PickAction = vscode.QuickPickItem &
       (
         | { actionKind: "file"; target: McpIdeTarget }
+        | { actionKind: "copy-claude-cli" }
+        | { actionKind: "copy-codex-cli" }
         | { actionKind: "copy-url" }
         | { actionKind: "copy-stdio" }
         | { actionKind: "remove" }
       );
 
     const items: PickAction[] = [];
+    if (wsRoot) {
+      items.push({
+        actionKind: "file",
+        target: "claude-workspace",
+        label: "$(sparkle) Claude Code — This Workspace",
+        description: ".mcp.json",
+      });
+    }
+    items.push(
+      {
+        actionKind: "file",
+        target: "codex-global",
+        label: "$(sparkle) OpenAI Codex — Global",
+        description: "~/.codex/config.toml",
+      },
+      {
+        actionKind: "copy-claude-cli",
+        label: "$(terminal) Claude Code — Copy CLI Command",
+        description: buildClaudeCliCommand(url),
+      },
+      {
+        actionKind: "copy-codex-cli",
+        label: "$(terminal) OpenAI Codex — Copy CLI Command",
+        description: buildCodexCliCommand(url),
+      }
+    );
+    if (wsRoot) {
+      items.push({
+        actionKind: "file",
+        target: "vscode-workspace",
+        label: "$(plug) VS Code Copilot — This Workspace",
+        description: ".vscode/mcp.json",
+      });
+    }
+    items.push({
+      actionKind: "file",
+      target: "antigravity-global",
+      label: "$(sparkle) Antigravity — Global",
+      description: "~/.gemini/config/mcp_config.json",
+    });
     if (wsRoot) {
       items.push({
         actionKind: "file",
@@ -399,34 +448,10 @@ export class McpController implements vscode.Disposable {
       },
       {
         actionKind: "file",
-        target: "antigravity-global",
-        label: "$(sparkle) Antigravity — Global",
-        description: "~/.gemini/config/mcp_config.json",
-      },
-      {
-        actionKind: "file",
         target: "windsurf-global",
         label: "$(plug) Windsurf — Global",
         description: "~/.codeium/windsurf/mcp_config.json",
-      }
-    );
-    if (wsRoot) {
-      items.push(
-        {
-          actionKind: "file",
-          target: "vscode-workspace",
-          label: "$(plug) VS Code Copilot — This Workspace",
-          description: ".vscode/mcp.json",
-        },
-        {
-          actionKind: "file",
-          target: "claude-workspace",
-          label: "$(plug) Claude Code — This Workspace",
-          description: ".mcp.json",
-        }
-      );
-    }
-    items.push(
+      },
       {
         actionKind: "copy-url",
         label: "$(copy) Copy Streamable HTTP URL",
@@ -439,7 +464,7 @@ export class McpController implements vscode.Disposable {
       },
       {
         actionKind: "remove",
-        label: "$(trash) Remove MPyFlow from IDE MCP Config...",
+        label: "$(trash) Remove MPyFlow from Agent MCP Config...",
         description: "Remove only the 'mpyflow' entry from a config file",
       }
     );
@@ -448,6 +473,24 @@ export class McpController implements vscode.Disposable {
       placeHolder: `Configure MPyFlow MCP Server (${url})`,
     });
     if (!picked) {
+      return;
+    }
+
+    if (picked.actionKind === "copy-claude-cli") {
+      const cmd = buildClaudeCliCommand(url);
+      await vscode.env.clipboard.writeText(cmd);
+      vscode.window.showInformationMessage(
+        `Copied Claude Code MCP command: ${cmd}. Run it in your terminal, then restart Claude Code (or open a new session) while VS Code is open.`
+      );
+      return;
+    }
+
+    if (picked.actionKind === "copy-codex-cli") {
+      const cmd = buildCodexCliCommand(url);
+      await vscode.env.clipboard.writeText(cmd);
+      vscode.window.showInformationMessage(
+        `Copied OpenAI Codex MCP command: ${cmd}. Run it in your terminal, then restart Codex (or open a new session) while VS Code is open.`
+      );
       return;
     }
 
@@ -482,7 +525,13 @@ export class McpController implements vscode.Disposable {
           `Configured MPyFlow MCP in ${configPath} using temporary fallback port ${activePort} because port ${configuredPort} was busy in another window. Re-run in your primary window or set a dedicated 'espMpremote.mcp.port'.`
         );
       } else {
-        vscode.window.showInformationMessage(`Configured MPyFlow MCP in ${configPath}`);
+        const restartHint =
+          picked.target === "codex-global"
+            ? "Restart Codex (or open a new session) while VS Code is open to load the MPyFlow MCP tools."
+            : picked.target === "claude-workspace"
+              ? "Restart Claude Code (or open a new session) while VS Code is open to load the MPyFlow MCP tools."
+              : "Reload or restart your AI agent if the MPyFlow tools do not appear automatically.";
+        vscode.window.showInformationMessage(`Configured MPyFlow MCP in ${configPath}. ${restartHint}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -493,6 +542,30 @@ export class McpController implements vscode.Disposable {
   private async runRemoveMcpConfigFlow(wsRoot?: string): Promise<void> {
     type RemoveItem = vscode.QuickPickItem & { target: McpIdeTarget; filePath: string };
     const candidates: Array<{ target: McpIdeTarget; label: string; shortPath: string }> = [];
+    if (wsRoot) {
+      candidates.push({
+        target: "claude-workspace",
+        label: "Claude Code — This Workspace",
+        shortPath: ".mcp.json",
+      });
+    }
+    candidates.push({
+      target: "codex-global",
+      label: "OpenAI Codex — Global",
+      shortPath: "~/.codex/config.toml",
+    });
+    if (wsRoot) {
+      candidates.push({
+        target: "vscode-workspace",
+        label: "VS Code Copilot — This Workspace",
+        shortPath: ".vscode/mcp.json",
+      });
+    }
+    candidates.push({
+      target: "antigravity-global",
+      label: "Antigravity — Global",
+      shortPath: "~/.gemini/config/mcp_config.json",
+    });
     if (wsRoot) {
       candidates.push({
         target: "cursor-workspace",
@@ -507,30 +580,11 @@ export class McpController implements vscode.Disposable {
         shortPath: "~/.cursor/mcp.json",
       },
       {
-        target: "antigravity-global",
-        label: "Antigravity — Global",
-        shortPath: "~/.gemini/config/mcp_config.json",
-      },
-      {
         target: "windsurf-global",
         label: "Windsurf — Global",
         shortPath: "~/.codeium/windsurf/mcp_config.json",
       }
     );
-    if (wsRoot) {
-      candidates.push(
-        {
-          target: "vscode-workspace",
-          label: "VS Code Copilot — This Workspace",
-          shortPath: ".vscode/mcp.json",
-        },
-        {
-          target: "claude-workspace",
-          label: "Claude Code — This Workspace",
-          shortPath: ".mcp.json",
-        }
-      );
-    }
 
     const items: RemoveItem[] = candidates.map((c) => {
       const filePath = resolveMcpConfigPath(c.target, { workspaceRoot: wsRoot });
@@ -544,7 +598,7 @@ export class McpController implements vscode.Disposable {
     });
 
     const chosen = await vscode.window.showQuickPick(items, {
-      placeHolder: "Select IDE config file to remove the 'mpyflow' MCP entry from",
+      placeHolder: "Select AI agent config file to remove the 'mpyflow' MCP entry from",
     });
     if (!chosen) {
       return;
@@ -569,9 +623,9 @@ export class McpController implements vscode.Disposable {
     if (!url) {
       const choice = await vscode.window.showInformationMessage(
         "MPyFlow MCP server is not running.",
-        "Configure AI IDE..."
+        "Configure AI Agent..."
       );
-      if (choice === "Configure AI IDE...") {
+      if (choice === "Configure AI Agent...") {
         await this.runConfigureMcpCommand();
       }
       return;
@@ -579,10 +633,10 @@ export class McpController implements vscode.Disposable {
 
     const choice = await vscode.window.showInformationMessage(
       `MPyFlow MCP Server is listening at ${url}`,
-      "Configure AI IDE...",
+      "Configure AI Agent...",
       "Copy URL"
     );
-    if (choice === "Configure AI IDE...") {
+    if (choice === "Configure AI Agent...") {
       await this.runConfigureMcpCommand();
     } else if (choice === "Copy URL") {
       await vscode.env.clipboard.writeText(url);

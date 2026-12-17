@@ -20,7 +20,12 @@ async function waitFor(predicate, timeoutMs = 2000, intervalMs = 15) {
   }
 }
 
-const { MpremoteBridge } = require(path.join(rootDir, "dist", "bridge", "MpremoteBridge.js"));
+const { MpremoteBridge, resolveMountedSubdirPath } = require(
+  path.join(rootDir, "dist", "bridge", "MpremoteBridge.js")
+);
+const { detectLocalMountHint } = require(
+  path.join(rootDir, "dist", "execution", "MountHintHelper.js")
+);
 const { getVenvPythonPath } = require(path.join(rootDir, "dist", "env", "EnvironmentManager.js"));
 const {
   parsePlotLine,
@@ -303,26 +308,40 @@ async function main() {
         "class DummySerial:",
         "    is_open = True",
         "    in_waiting = 0",
-        "    def __init__(self): self.writes = []",
+        "    def __init__(self):",
+        "        self.writes = []",
+        "        self.cancelled = []",
         "    def write(self, d): self.writes.append(d)",
         "    def flush(self): pass",
         "    def read(self, n): return b''",
+        "    def cancel_read(self): self.cancelled.append('read')",
+        "    def cancel_write(self): self.cancelled.append('write')",
         "class DummyTransport:",
         "    def __init__(self):",
         "        self.serial = DummySerial()",
         "        self.use_raw_paste = True",
+        "        self.in_raw_repl = False",
         "        self.attempts = 0",
         "        self.entered = []",
-        "    def enter_raw_repl(self, soft_reset=False, timeout_overall=10): self.entered.append(soft_reset)",
-        "    def exit_raw_repl(self): pass",
-        "    def read_until(self, min_num_bytes, ending, timeout=None, timeout_overall=None): return b'>>> '",
+        "        self.exited = 0",
+        "        self.closed = False",
+        "    def enter_raw_repl(self, soft_reset=False, timeout_overall=10):",
+        "        self.entered.append(soft_reset)",
+        "        self.in_raw_repl = True",
+        "    def exit_raw_repl(self):",
+        "        self.exited += 1",
+        "        self.in_raw_repl = False",
+        "    def close(self): self.closed = True",
+        "    def read_until(self, min_num_bytes, ending, timeout=None, timeout_overall=None):",
+        "        if ending == b'OK': raise m.SerialException('USB-CDC dropped on reset')",
+        "        return b'>>> '",
         "    def exec_raw_no_follow(self, code):",
         "        self.attempts += 1",
         "        if self.attempts == 1:",
         "            self.use_raw_paste = False",
         "            raise RuntimeError(\"could not exec command (response: b'ra')\")",
         "s = object.__new__(m.RealSerialSession)",
-        "s.port = 'COM3'; s.baudrate = 115200; s._on_repl_data = None; s._pending_repl_leftover = ''; s._closed = False",
+        "s.port = 'COM3'; s.baudrate = 115200; s._on_repl_data = None; s._on_mount_state = None; s._mounted_path = None; s._mounted_unsafe_links = False; s._pending_repl_leftover = ''; s._closed = False",
         "s._write_lock = threading.Lock(); s.transport = DummyTransport()",
         "s._exec_raw_no_follow_robust('print(1)')",
         "assert s.transport.attempts == 2, s.transport.attempts",
@@ -342,6 +361,29 @@ async function main() {
         "except m.UartInterferenceError:",
         "    pass",
         "assert any(b'\\x04' in w for w in s.transport.serial.writes), s.transport.serial.writes",
+        "# hard_reset() must write machine.reset() directly (no exec_raw_no_follow / exit_raw_repl) and survive USB-CDC drop",
+        "prev_attempts = s.transport.attempts",
+        "prev_exited = s.transport.exited",
+        "s.transport.serial.writes.clear()",
+        "s.hard_reset()",
+        "assert s.transport.attempts == prev_attempts, 'hard_reset must not call exec_raw_no_follow'",
+        "assert s.transport.exited == prev_exited, 'hard_reset must not call exit_raw_repl'",
+        "assert b'import machine; machine.reset()\\x04' in s.transport.serial.writes, s.transport.serial.writes",
+        "assert s.transport.in_raw_repl is False",
+        "# close() must cancel pending I/O and close transport",
+        "s.close()",
+        "assert s.transport.serial.cancelled == ['read', 'write'], s.transport.serial.cancelled",
+        "assert s.transport.closed is True",
+        "# _close_session_bounded() must return quickly even when close() hangs",
+        "import time",
+        "class FastSess:",
+        "    def close(self): pass",
+        "class HungSess:",
+        "    def close(self): time.sleep(0.5)",
+        "assert m._close_session_bounded(FastSess(), timeout=0.2) is True",
+        "t0 = time.monotonic()",
+        "assert m._close_session_bounded(HungSess(), timeout=0.08) is False",
+        "assert time.monotonic() - t0 < 0.35",
         "print('PY_HELPERS_OK')",
       ].join("\n"),
       bridgePath,
@@ -458,12 +500,272 @@ async function main() {
   }
   console.log("[11c] FirmwareFlasher HTML parser, esptool args/chips & UF2 safety OK");
 
+  // 11d. Mount Workspace Live (/remote) on MockTransport + resolveMountedSubdirPath
+  assert.equal(resolveMountedSubdirPath(path.join("C:", "ws", "main.py"), path.join("C:", "ws")), undefined);
+  const subDirTestRoot = path.join(os.tmpdir(), "esp-subdir-root");
+  assert.equal(
+    resolveMountedSubdirPath(path.join(subDirTestRoot, "examples", "ble", "main.py"), subDirTestRoot),
+    "/remote/examples/ble"
+  );
+  assert.equal(
+    resolveMountedSubdirPath(path.join(os.tmpdir(), "outside.py"), subDirTestRoot),
+    undefined
+  );
+
+  const tmpMountWs = fs.mkdtempSync(path.join(os.tmpdir(), "esp-mount-test-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpMountWs, "ble_advertising.py"),
+      "ADV_NAME = 'MPY_BLE_V1'\ndef payload():\n    return 'ADV:' + ADV_NAME\n",
+      "utf-8"
+    );
+    fs.mkdirSync(path.join(tmpMountWs, "nested"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpMountWs, "nested", "helper.py"),
+      "def greet():\n    return 'NESTED_OK'\n",
+      "utf-8"
+    );
+
+    const mountEvents = [];
+    const onMountEv = (ev) => mountEvents.push(ev);
+    bridge.on("mountState", onMountEv);
+
+    // Before mount: importing local sibling module fails
+    const beforeMountExec = await bridge.execCode("import ble_advertising\nprint(ble_advertising.payload())", 0, true);
+    assert.ok(
+      beforeMountExec.stderr.includes("No module named 'ble_advertising'"),
+      `Expected ImportError before mount, got: ${beforeMountExec.stderr}`
+    );
+
+    // Mount workspace
+    const mountedState = await bridge.mountWorkspace(tmpMountWs);
+    assert.equal(mountedState.mounted, true);
+    assert.equal(mountedState.mountPoint, "/remote");
+    assert.equal(bridge.mountState.mounted, true);
+    assert.ok(mountEvents.some((e) => e.mounted === true), "Expected mountState event");
+
+    // After mount: sibling import works without copying to board flash
+    const afterMountExec = await bridge.execCode("import ble_advertising\nprint(ble_advertising.payload())", 0, true);
+    assert.equal(afterMountExec.stderr, "");
+    assert.equal(afterMountExec.stdout.trim(), "ADV:MPY_BLE_V1");
+
+    const boardRootAfterMount = await bridge.listDir("/");
+    assert.ok(
+      !boardRootAfterMount.some((e) => e.name === "ble_advertising.py" || e.name === "remote"),
+      "Mounted module must NOT be copied to board flash"
+    );
+
+    // Live edit on disk + softReset=true automatically reloads mounted module
+    fs.writeFileSync(
+      path.join(tmpMountWs, "ble_advertising.py"),
+      "ADV_NAME = 'MPY_BLE_V2'\ndef payload():\n    return 'ADV:' + ADV_NAME\n",
+      "utf-8"
+    );
+    const liveReloadExec = await bridge.execCode("import ble_advertising\nprint(ble_advertising.payload())", 0, true);
+    assert.equal(liveReloadExec.stderr, "");
+    assert.equal(liveReloadExec.stdout.trim(), "ADV:MPY_BLE_V2");
+
+    // Nested subdirectory sysPathPrepend
+    const nestedExec = await bridge.execCode("import helper\nprint(helper.greet())", 0, true, "/remote/nested");
+    assert.equal(nestedExec.stderr, "");
+    assert.equal(nestedExec.stdout.trim(), "NESTED_OK");
+
+    // Flash safety guard: cannot write/delete /remote via flash FS ops
+    await assert.rejects(() => bridge.removeFile("/remote"), /Cannot modify mounted local workspace/i);
+    await assert.rejects(
+      () => bridge.writeFile("/remote/should_fail.py", Buffer.from("x = 1\n", "utf-8")),
+      /Cannot modify mounted local workspace/i
+    );
+
+    // Unmount restores normal behavior
+    const unmountedState = await bridge.unmountWorkspace();
+    assert.equal(unmountedState.mounted, false);
+    assert.equal(bridge.mountState.mounted, false);
+    const afterUmountExec = await bridge.execCode("import ble_advertising", 0, true);
+    assert.ok(afterUmountExec.stderr.includes("No module named 'ble_advertising'"));
+
+    bridge.off("mountState", onMountEv);
+    console.log("[11d] Mount Workspace Live (/remote), live reload, sysPathPrepend & flash guard OK");
+  } finally {
+    fs.rmSync(tmpMountWs, { recursive: true, force: true });
+  }
+
+  // 11e. Smart mount hint detection (ImportError + ENOENT, zero false positives)
+  const tmpHintWs = fs.mkdtempSync(path.join(os.tmpdir(), "esp-hint-test-"));
+  try {
+    fs.writeFileSync(path.join(tmpHintWs, "ble_advertising.py"), "X = 1\n", "utf-8");
+    fs.mkdirSync(path.join(tmpHintWs, "mypkg"), { recursive: true });
+    fs.writeFileSync(path.join(tmpHintWs, "mypkg", "__init__.py"), "Y = 2\n", "utf-8");
+    fs.writeFileSync(path.join(tmpHintWs, "config.json"), '{"ok":true}\n', "utf-8");
+    const appPath = path.join(tmpHintWs, "main.py");
+
+    // 1) Local module exists & unmounted -> hint returned with clear one-sentence reason
+    const hImport = detectLocalMountHint({
+      stderr: "Traceback (most recent call last):\n  File \"<stdin>\", line 1, in <module>\nImportError: no module named 'ble_advertising'\n",
+      code: "import ble_advertising\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: false,
+    });
+    assert.ok(hImport, "Expected ImportError mount hint for existing local module");
+    assert.equal(hImport.kind, "import");
+    assert.equal(hImport.missingName, "ble_advertising");
+    assert.equal(hImport.targetDir, path.resolve(tmpHintWs));
+    assert.ok(hImport.message.includes("/remote") && hImport.message.includes("ble_advertising"));
+
+    // 2) Missing external lib / typo -> null (no false positive!)
+    const hTypo = detectLocalMountHint({
+      stderr: "ImportError: no module named 'umqtt'\n",
+      code: "import umqtt\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: false,
+    });
+    assert.equal(hTypo, null, "Must NOT suggest mounting for missing external module 'umqtt'");
+
+    // 3) Already mounted -> null
+    const hMounted = detectLocalMountHint({
+      stderr: "ImportError: no module named 'ble_advertising'\n",
+      code: "import ble_advertising\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: true,
+    });
+    assert.equal(hMounted, null, "Must NOT suggest mounting when already mounted");
+
+    // 4) Package directory <pkg>/__init__.py -> hint returned
+    const hPkg = detectLocalMountHint({
+      stderr: "ModuleNotFoundError: No module named 'mypkg'\n",
+      code: "import mypkg\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: false,
+    });
+    assert.ok(hPkg && hPkg.kind === "import" && hPkg.missingName === "mypkg");
+
+    // 5) OSError ENOENT for existing local file -> hint returned
+    const hEnoent = detectLocalMountHint({
+      stderr: "Traceback (most recent call last):\n  File \"<stdin>\", line 2, in <module>\nOSError: [Errno 2] ENOENT\n",
+      code: "import json\nf = open('config.json')\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: false,
+    });
+    assert.ok(hEnoent, "Expected ENOENT mount hint for existing config.json");
+    assert.equal(hEnoent.kind, "enoent");
+    assert.equal(hEnoent.missingName, "config.json");
+
+    // 6) OSError ENOENT for nonexistent/typo filename -> null (no false positive!)
+    const hEnoentTypo = detectLocalMountHint({
+      stderr: "Traceback (most recent call last):\n  File \"<stdin>\", line 1, in <module>\nOSError: [Errno 2] ENOENT\n",
+      code: "f = open('nonexistent_typo.json')\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: false,
+    });
+    assert.equal(hEnoentTypo, null, "Must NOT suggest mounting when literal file does not exist locally");
+
+    // 7) OSError ENOENT for explicit absolute board flash path -> null
+    const hEnoentAbs = detectLocalMountHint({
+      stderr: "Traceback (most recent call last):\n  File \"<stdin>\", line 1, in <module>\nOSError: [Errno 2] ENOENT\n",
+      code: "f = open('/flash_only.txt')\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: false,
+    });
+    assert.equal(hEnoentAbs, null, "Must NOT suggest mounting for explicit absolute '/' flash path");
+
+    // 8) OSError ENOENT for dynamic open(cfg_path) when project has files -> generic enoent hint
+    const hEnoentDynamic = detectLocalMountHint({
+      stderr: "Traceback (most recent call last):\n  File \"<stdin>\", line 2, in <module>\nOSError: [Errno 2] ENOENT\n",
+      code: "cfg_path = 'config.json'\nf = open(cfg_path)\n",
+      localFilePath: appPath,
+      workspaceRoots: [tmpHintWs],
+      isMounted: false,
+    });
+    assert.ok(hEnoentDynamic && hEnoentDynamic.kind === "enoent" && hEnoentDynamic.missingName === null);
+    console.log("[11e] Smart MountHintHelper (ImportError + ENOENT, zero false positives) OK");
+  } finally {
+    fs.rmSync(tmpHintWs, { recursive: true, force: true });
+  }
+
+  // 11f. Out-of-band ports/list must not block behind a running script in worker_loop
+  const bgExec = bridge.execCode("import time\ntime.sleep(5)");
+  await new Promise((r) => setTimeout(r, 120));
+  const tPortsDuringExec = performance.now();
+  const portsWhileBusy = await bridge.listPorts(true);
+  const portsBusyMs = performance.now() - tPortsDuringExec;
+  assert.ok(portsBusyMs < 1500, `Expected out-of-band ports/list < 1500ms, got ${portsBusyMs}ms`);
+  assert.ok(portsWhileBusy.some((p) => p.port === "mock://esp32-mvp"));
+  await bridge.interrupt();
+  await bgExec;
+  console.log(`[11f] Out-of-band ports/list while execCode running OK (${portsBusyMs.toFixed(1)} ms)`);
+
   // 12. Delete temp file and disconnect
   await bridge.removeFile("/test_mvp.py");
   await bridge.disconnect();
   console.log("[12] fs/rm + device/disconnect OK. State transitions:", states);
 
   bridge.dispose();
+
+  // 13. Resilient disconnect(): force-restart wedged sidecar on disconnect RPC timeout
+  const tmpStubDir = fs.mkdtempSync(path.join(os.tmpdir(), "esp-stuck-bridge-"));
+  const markerPath = path.join(tmpStubDir, "first-launch.marker");
+  const stubScriptPath = path.join(tmpStubDir, "stuck_stub.py");
+  fs.writeFileSync(
+    stubScriptPath,
+    [
+      "import json, os, sys",
+      `MARKER = ${JSON.stringify(markerPath)}`,
+      "is_first = not os.path.exists(MARKER)",
+      "if is_first:",
+      "    with open(MARKER, 'w', encoding='utf-8') as f:",
+      "        f.write('1')",
+      "def send(obj):",
+      "    sys.stdout.write(json.dumps(obj) + '\\n')",
+      "    sys.stdout.flush()",
+      "for line in sys.stdin:",
+      "    line = line.strip()",
+      "    if not line: continue",
+      "    msg = json.loads(line)",
+      "    rid = msg.get('id')",
+      "    method = msg.get('method')",
+      "    if method == 'device/connect':",
+      "        port = msg.get('params', {}).get('port', 'COM3')",
+      "        send({'jsonrpc': '2.0', 'method': 'device/state', 'params': {'state': 'idle', 'port': port}})",
+      "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'connected': True, 'port': port}})",
+      "    elif method == 'device/disconnect':",
+      "        if not is_first:",
+      "            send({'jsonrpc': '2.0', 'method': 'device/state', 'params': {'state': 'offline', 'port': None}})",
+      "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'disconnected': True}})",
+      "    elif method == 'ports/list':",
+      "        if not is_first:",
+      "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'ports': [{'port': 'mock://recovered', 'description': 'Recovered', 'hwid': '', 'manufacturer': '', 'isMock': True}]}})",
+    ].join("\n") + "\n",
+    "utf-8"
+  );
+  const stuckBridge = new MpremoteBridge(pyExe, stubScriptPath);
+  const stuckStates = [];
+  stuckBridge.on("deviceState", (ev) => stuckStates.push(ev.state));
+  try {
+    await stuckBridge.connect("COM3", 115200);
+    assert.equal(stuckBridge.currentPort, "COM3");
+    assert.equal(stuckBridge.connectionState, "idle");
+    await stuckBridge.disconnect(300);
+    assert.equal(stuckBridge.currentPort, null);
+    assert.equal(stuckBridge.connectionState, "offline");
+    assert.ok(stuckStates.includes("offline"), `Expected offline deviceState event, got ${JSON.stringify(stuckStates)}`);
+    const recoveredPorts = await stuckBridge.listPorts(true);
+    assert.ok(
+      recoveredPorts.some((p) => p.port === "mock://recovered"),
+      `Expected fresh sidecar after force-restart, got ${JSON.stringify(recoveredPorts)}`
+    );
+    console.log("[13] Force-restart recovery on hung device/disconnect OK");
+  } finally {
+    stuckBridge.dispose();
+    fs.rmSync(tmpStubDir, { recursive: true, force: true });
+  }
+
   console.log("\nALL MVP BRIDGE TESTS PASSED.");
 }
 

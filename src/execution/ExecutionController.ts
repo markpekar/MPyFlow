@@ -1,11 +1,14 @@
+import * as path from "node:path";
 import * as vscode from "vscode";
 import {
   BridgeRpcError,
   MpremoteBridge,
+  resolveMountedSubdirPath,
   UART_INTERFERENCE_RPC_CODE,
 } from "../bridge/MpremoteBridge";
 import { ReplTerminal } from "../terminal/ReplTerminal";
 import { ExtensionLogger } from "../utils/ExtensionLogger";
+import { detectLocalMountHint, findContainingWorkspaceRoot } from "./MountHintHelper";
 
 export class UartRecoveryCancelledError extends Error {
   constructor(message = "Operation cancelled to keep background jobs running") {
@@ -233,12 +236,31 @@ export class ExecutionController {
     vscode.window.showErrorMessage(`Run failed: ${msg}`);
   }
 
+  private async enableAlwaysAutoMount(): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration("espMpremote");
+    const inspectedConnect =
+      typeof cfg.inspect === "function" ? cfg.inspect<boolean>("autoMountOnConnect") : undefined;
+    const inspectedRun =
+      typeof cfg.inspect === "function" ? cfg.inspect<boolean>("autoMountOnRun") : undefined;
+    const hasWorkspace =
+      (inspectedConnect?.workspaceValue !== undefined ||
+        inspectedRun?.workspaceValue !== undefined) &&
+      vscode.ConfigurationTarget?.Workspace !== undefined;
+    const target = hasWorkspace
+      ? vscode.ConfigurationTarget.Workspace
+      : vscode.ConfigurationTarget.Global;
+    await cfg.update("autoMountOnConnect", true, target);
+    await cfg.update("autoMountOnRun", true, target);
+    this.logger.log("[mount] Enabled Always Auto-Mount (autoMountOnConnect + autoMountOnRun)");
+  }
+
   public async runCodeOnDevice(
     label: string,
     code: string,
     fileKey: string | null = null,
     skipPreStop = false,
-    softResetOverride?: boolean
+    softResetOverride?: boolean,
+    sysPathPrepend?: string
   ): Promise<void> {
     if (!this.bridge.currentPort || this.startingRun) {
       return;
@@ -255,11 +277,29 @@ export class ExecutionController {
         return;
       }
 
-      const softReset =
-        softResetOverride ??
-        vscode.workspace
-          .getConfiguration("espMpremote")
-          .get<boolean>("softResetBeforeRun", true);
+      const cfg = vscode.workspace.getConfiguration("espMpremote");
+      let effectiveSysPathPrepend = sysPathPrepend;
+      if (
+        !this.bridge.mountState?.mounted &&
+        fileKey?.startsWith("local:") &&
+        cfg.get<boolean>("autoMountOnRun", false)
+      ) {
+        const localFile = fileKey.slice("local:".length);
+        const wsRoots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+        const mountDir = findContainingWorkspaceRoot(localFile, wsRoots) ?? path.dirname(localFile);
+        try {
+          await this.bridge.mountWorkspace(mountDir);
+          effectiveSysPathPrepend =
+            effectiveSysPathPrepend ??
+            resolveMountedSubdirPath(localFile, mountDir, this.bridge.mountState.mountPoint);
+          this.logger.log(`[mount] Auto-mounted '${mountDir}' before running ${label}`);
+        } catch (mountErr) {
+          const mountMsg = mountErr instanceof Error ? mountErr.message : String(mountErr);
+          this.logger.log(`[mount] Auto-mount on run skipped: ${mountMsg}`);
+        }
+      }
+
+      const softReset = softResetOverride ?? cfg.get<boolean>("softResetBeforeRun", true);
 
       const runPort = this.bridge.currentPort;
       const term = this.ensureReplTerminal(true);
@@ -279,7 +319,12 @@ export class ExecutionController {
         term.setExecRunning(true);
         this.deps.onRunStarted?.();
         try {
-          const { stdout, stderr } = await this.bridge.execCode(code, 0, softReset);
+          const { stdout, stderr } = await this.bridge.execCode(
+            code,
+            0,
+            softReset,
+            effectiveSysPathPrepend
+          );
           const elapsed = Date.now() - start;
           if (stdout && !streamedAny) {
             term.writeOutput(stdout);
@@ -298,12 +343,76 @@ export class ExecutionController {
             if (stderr) {
               term.writeError(stderr);
               this.logger.log(`[stderr]\n${stderr}`);
-              const missingMod = stderr.match(/ImportError:\s+no module named ['"]([^'"]+)['"]/i);
-              if (missingMod) {
-                term.writeDim(
-                  `Tip: Module '${missingMod[1]}' was not found on the board. ` +
-                    `Drag '${missingMod[1]}.py' into On Board or run 'MicroPython: Install Package (mip)'.`
+              const localFile = fileKey?.startsWith("local:")
+                ? fileKey.slice("local:".length)
+                : undefined;
+              const wsRoots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+              const mountHint = detectLocalMountHint({
+                stderr,
+                code,
+                localFilePath: localFile,
+                workspaceRoots: wsRoots,
+                isMounted: Boolean(this.bridge.mountState?.mounted),
+              });
+              if (mountHint) {
+                term.writeDim(mountHint.terminalTip);
+                void vscode.window
+                  .showInformationMessage(
+                    mountHint.message,
+                    "Mount Workspace & Re-run",
+                    "Always Auto-Mount"
+                  )
+                  .then(async (choice) => {
+                    if (
+                      (choice !== "Mount Workspace & Re-run" && choice !== "Always Auto-Mount") ||
+                      !this.bridge.currentPort
+                    ) {
+                      return;
+                    }
+                    try {
+                      if (choice === "Always Auto-Mount") {
+                        await this.enableAlwaysAutoMount();
+                      }
+                      await this.bridge.mountWorkspace(mountHint.targetDir);
+                      const nextPrepend = localFile
+                        ? resolveMountedSubdirPath(
+                            localFile,
+                            mountHint.targetDir,
+                            this.bridge.mountState.mountPoint
+                          )
+                        : undefined;
+                      await this.runCodeOnDevice(
+                        label,
+                        code,
+                        fileKey,
+                        false,
+                        undefined,
+                        nextPrepend
+                      );
+                    } catch (mountErr) {
+                      const mountMsg =
+                        mountErr instanceof Error ? mountErr.message : String(mountErr);
+                      vscode.window.showErrorMessage(`Failed to mount workspace: ${mountMsg}`);
+                    }
+                  });
+              } else {
+                const missingMod = stderr.match(
+                  /(?:ImportError|ModuleNotFoundError):\s+no module named ['"]([^'"]+)['"]/i
                 );
+                if (missingMod) {
+                  const modName = missingMod[1];
+                  if (this.bridge.mountState?.mounted) {
+                    term.writeDim(
+                      `Tip: Module '${modName}' was not found in /remote (${this.bridge.mountState.localPath}) or on the board. ` +
+                        `Check the module filename/path or install it with 'MPyFlow: Install Package (mip)'.`
+                    );
+                  } else {
+                    term.writeDim(
+                      `Tip: Module '${modName}' was not found on the board. ` +
+                        `Drag '${modName}.py' into On Board or install it with 'MPyFlow: Install Package (mip)'.`
+                    );
+                  }
+                }
               }
             }
             term.writeDim(
@@ -320,7 +429,15 @@ export class ExecutionController {
             runPort,
             term,
             isUartInterferenceError(err)
-              ? () => this.runCodeOnDevice(label, code, fileKey, true, true)
+              ? () =>
+                  this.runCodeOnDevice(
+                    label,
+                    code,
+                    fileKey,
+                    true,
+                    true,
+                    effectiveSysPathPrepend
+                  )
               : undefined
           );
         } finally {

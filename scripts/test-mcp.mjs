@@ -20,8 +20,14 @@ const { McpToolRegistry, MAX_MCP_OUTPUT_CHARS } = require(
   path.join(rootDir, "dist", "mcp", "McpTools.js")
 );
 const { McpHttpServer } = require(path.join(rootDir, "dist", "mcp", "McpHttpServer.js"));
-const { resolveMcpConfigPath, upsertMcpConfigFile, removeMcpConfigEntry, buildStdioSnippet } =
-  require(path.join(rootDir, "dist", "mcp", "McpConfigWriter.js"));
+const {
+  resolveMcpConfigPath,
+  upsertMcpConfigFile,
+  removeMcpConfigEntry,
+  buildStdioSnippet,
+  buildClaudeCliCommand,
+  buildCodexCliCommand,
+} = require(path.join(rootDir, "dist", "mcp", "McpConfigWriter.js"));
 
 function rawHttpRequest(port, method, reqPath, headers = {}, body = "") {
   return new Promise((resolve, reject) => {
@@ -98,6 +104,7 @@ async function main() {
 
   const discoveryFilePath = path.join(tmpWs, ".mpyflow-discovery.json");
   let stopCalls = 0;
+  let boardMutatedCalls = 0;
 
   const registry = new McpToolRegistry({
     bridge,
@@ -110,6 +117,9 @@ async function main() {
     getDefaultBaudrate: () => 115200,
     getDefaultSoftReset: () => true,
     getIncludeMockDevice: () => true,
+    onBoardMutated: () => {
+      boardMutatedCalls++;
+    },
   });
 
   const server = new McpHttpServer({
@@ -137,6 +147,20 @@ async function main() {
     });
     assert.equal(badOrigin.status, 403, "External Origin header must be rejected with 403");
 
+    const nullOrigin = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "null" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    assert.equal(nullOrigin.status, 403, "Origin: null must be rejected with 403");
+
+    const badContentType = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    assert.equal(badContentType.status, 415, "Non-JSON Content-Type must be rejected with 415");
+
     const healthResp = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(healthResp.status, 200);
     const healthJson = await healthResp.json();
@@ -145,7 +169,7 @@ async function main() {
 
     const getMcpResp = await fetch(url, { method: "GET" });
     assert.equal(getMcpResp.status, 405);
-    console.log("[2] HTTP security (Host/Origin 403, /health 200, GET /mcp 405) OK");
+    console.log("[2] HTTP security (Host/Origin/null 403, Content-Type 415, /health 200, GET /mcp 405) OK");
 
     // 2. MCP lifecycle: initialize -> notifications/initialized -> ping -> tools/list
     const initResp = await rpcPost(url, {
@@ -163,6 +187,15 @@ async function main() {
     assert.ok(sessionId, "initialize must return Mcp-Session-Id header");
     assert.equal(initResp.json.result.protocolVersion, "2025-03-26");
     assert.ok(initResp.json.result.capabilities?.tools);
+    assert.equal(typeof initResp.json.result.instructions, "string");
+    assert.ok(
+      initResp.json.result.instructions.includes("NEVER run mpremote"),
+      "initialize instructions must explicitly forbid shell mpremote"
+    );
+    assert.ok(
+      initResp.json.result.instructions.includes("mpy_mount_workspace"),
+      "initialize instructions must mention mpy_mount_workspace"
+    );
 
     const notifResp = await rpcPost(
       url,
@@ -190,10 +223,13 @@ async function main() {
       "mpy_write_file",
       "mpy_delete_file",
       "mpy_sync_project",
+      "mpy_mount_workspace",
+      "mpy_unmount_workspace",
+      "mpy_mip_install",
     ]) {
       assert.ok(toolNames.includes(expected), `Missing tool ${expected}`);
     }
-    assert.equal(toolNames.length, 13);
+    assert.equal(toolNames.length, 16);
     console.log(`[3] MCP lifecycle & tools/list (${toolNames.length} tools) OK`);
 
     // 3. Disconnected status -> list_ports -> connect -> connected status
@@ -385,7 +421,67 @@ async function main() {
       ).json
     );
     assert.equal(traversalRun.isError, true, "Path traversal outside workspace must fail");
-    console.log("[7] Workspace filePath, board:/main.py, and path traversal block OK");
+
+    // Symlink escape guard
+    const symlinkInWs = path.join(tmpWs, "escape_link.py");
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideFile, symlinkInWs, "file");
+      symlinkCreated = true;
+    } catch {
+      // Windows without Developer Mode / SeCreateSymbolicLinkPrivilege may throw EPERM
+    }
+    if (symlinkCreated) {
+      const symlinkRun = parseToolJson(
+        (
+          await rpcPost(
+            url,
+            {
+              jsonrpc: "2.0",
+              id: 1401,
+              method: "tools/call",
+              params: {
+                name: "mpy_run_code",
+                arguments: { filePath: "escape_link.py" },
+              },
+            },
+            sessionId
+          )
+        ).json
+      );
+      assert.equal(symlinkRun.isError, true, "Symlink pointing outside workspace must be blocked");
+    }
+
+    // Windows directory junction (works without admin rights) pointing outside workspace
+    const junctionDir = path.join(tmpWs, "escape_junction");
+    let junctionCreated = false;
+    try {
+      fs.symlinkSync(path.dirname(outsideFile), junctionDir, "junction");
+      junctionCreated = true;
+    } catch {
+      // ignore if unsupported
+    }
+    if (junctionCreated) {
+      const junctionRun = parseToolJson(
+        (
+          await rpcPost(
+            url,
+            {
+              jsonrpc: "2.0",
+              id: 1402,
+              method: "tools/call",
+              params: {
+                name: "mpy_run_code",
+                arguments: { filePath: path.join("escape_junction", path.basename(outsideFile)) },
+              },
+            },
+            sessionId
+          )
+        ).json
+      );
+      assert.equal(junctionRun.isError, true, "Junction pointing outside workspace must be blocked");
+    }
+    console.log("[7] Workspace filePath, board:/main.py, path traversal & symlink/junction guard OK");
 
     // 7. Board file write/read/list + project sync + reset + ANSI-stripped REPL read
     const writeRes = parseToolJson(
@@ -592,6 +688,283 @@ async function main() {
     );
     assert.equal(delMissingRes.isError, true);
 
+    // 8c. Mount Workspace Live via MCP (mpy_mount_workspace / mpy_unmount_workspace)
+    fs.writeFileSync(
+      path.join(tmpWs, "ble_advertising.py"),
+      "def get_adv():\n    return 'BLE_ADV_MCP_OK'\n",
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(tmpWs, "ble_main.py"),
+      "import ble_advertising\nprint(ble_advertising.get_adv())\n",
+      "utf-8"
+    );
+
+    const preMountRun = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 207,
+            method: "tools/call",
+            params: { name: "mpy_run_code", arguments: { filePath: "ble_main.py" } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(preMountRun.data.hasTraceback, true);
+    assert.ok(preMountRun.data.stderr.includes("No module named 'ble_advertising'"));
+
+    const outsideMount = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 208,
+            method: "tools/call",
+            params: {
+              name: "mpy_mount_workspace",
+              arguments: { workspacePath: path.dirname(outsideFile) },
+            },
+          },
+          sessionId
+        )
+      ).json
+    );
+    if (path.resolve(path.dirname(outsideFile)) !== path.resolve(tmpWs)) {
+      assert.equal(outsideMount.isError, true);
+    }
+
+    const mountRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 209,
+            method: "tools/call",
+            params: { name: "mpy_mount_workspace", arguments: {} },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(mountRes.data.ok, true);
+    assert.equal(mountRes.data.mounted, true);
+
+    const statusMounted = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          { jsonrpc: "2.0", id: 210, method: "tools/call", params: { name: "mpy_status" } },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(statusMounted.data.mount.mounted, true);
+
+    const mountedRun = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 211,
+            method: "tools/call",
+            params: { name: "mpy_run_code", arguments: { filePath: "ble_main.py" } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(mountedRun.data.ok, true);
+    assert.equal(mountedRun.data.stdout.trim(), "BLE_ADV_MCP_OK");
+
+    // Idempotent mpy_connect must reuse existing connection and preserve /remote mount
+    const idempConnectPort = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 2111,
+            method: "tools/call",
+            params: { name: "mpy_connect", arguments: { port: "mock://esp32-mvp" } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(idempConnectPort.data.connected, true);
+    assert.equal(idempConnectPort.data.alreadyConnected, true);
+    assert.equal(idempConnectPort.data.mount.mounted, true);
+
+    const idempConnectNoArgs = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 2112,
+            method: "tools/call",
+            params: { name: "mpy_connect", arguments: {} },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(idempConnectNoArgs.data.connected, true);
+    assert.equal(idempConnectNoArgs.data.alreadyConnected, true);
+    assert.equal(idempConnectNoArgs.data.mount.mounted, true);
+
+    const statusStillMounted = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          { jsonrpc: "2.0", id: 2113, method: "tools/call", params: { name: "mpy_status" } },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(statusStillMounted.data.mount.mounted, true);
+
+    const umountRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 212,
+            method: "tools/call",
+            params: { name: "mpy_unmount_workspace", arguments: {} },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(umountRes.data.ok, true);
+    assert.equal(umountRes.data.mounted, false);
+
+    // 8d. Install MicroPython package over USB via mpy_mip_install
+    const mipMissingPkg = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 213,
+            method: "tools/call",
+            params: { name: "mpy_mip_install", arguments: { package: "   " } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(mipMissingPkg.isError, true);
+
+    for (const unsafeArgs of [
+      { package: "ssd1306", index: "http://127.0.0.1:8080/index" },
+      { package: "ssd1306", index: "file:///etc/passwd" },
+      { package: "http://169.254.169.254/latest/meta-data" },
+    ]) {
+      const unsafeRes = parseToolJson(
+        (
+          await rpcPost(
+            url,
+            {
+              jsonrpc: "2.0",
+              id: 2131,
+              method: "tools/call",
+              params: { name: "mpy_mip_install", arguments: unsafeArgs },
+            },
+            sessionId
+          )
+        ).json
+      );
+      assert.equal(
+        unsafeRes.isError,
+        true,
+        `Unsafe mip args must be rejected: ${JSON.stringify(unsafeArgs)}`
+      );
+    }
+
+    const mutatedBeforeMip = boardMutatedCalls;
+    const mipDefaultRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 214,
+            method: "tools/call",
+            params: { name: "mpy_mip_install", arguments: { package: "ssd1306" } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(mipDefaultRes.data.ok, true);
+    assert.equal(mipDefaultRes.data.package, "ssd1306");
+    assert.equal(mipDefaultRes.data.target, "/lib");
+    assert.ok(Array.isArray(mipDefaultRes.data.output) && mipDefaultRes.data.output.length > 0);
+    assert.ok(boardMutatedCalls > mutatedBeforeMip, "Expected onBoardMutated after mpy_mip_install");
+
+    const libEntries = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 215,
+            method: "tools/call",
+            params: { name: "mpy_list_files", arguments: { path: "/lib" } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.ok(libEntries.data.entries.some((e) => e.path === "/lib/ssd1306.py"));
+
+    const mipCustomRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 216,
+            method: "tools/call",
+            params: {
+              name: "mpy_mip_install",
+              arguments: { package: "umqtt.simple@1.0.0", target: "custom_lib", mpy: false },
+            },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(mipCustomRes.data.ok, true);
+    assert.equal(mipCustomRes.data.target, "/custom_lib");
+
+    const customLibEntries = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 217,
+            method: "tools/call",
+            params: { name: "mpy_list_files", arguments: { path: "/custom_lib" } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.ok(customLibEntries.data.entries.some((e) => e.path === "/custom_lib/umqtt_simple.py"));
+    console.log("[8d] mpy_mip_install (default /lib + custom target + onBoardMutated) OK");
+
     assert.equal(stripAnsi("\x1b[32mOK\x1b[0m\r\n"), "OK\r\n");
     replBuffer.append("\x1b[31mERROR_ANSI_TEST\x1b[0m\r\n");
     const replRes = parseToolJson(
@@ -706,6 +1079,94 @@ async function main() {
     assert.equal(errOnRunEndCalled, true, "onRunEnd must still fire when execCode throws");
     assert.equal(errRegistry.isExecRunning, false);
     console.log("[8b] Output cap (128KB), parallel mpy_run_code serialization & error onRunEnd cleanup OK");
+
+    // 8c-extra. mpy_list_ports & mpy_disconnect must not block behind a running background script
+    const bgRunRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 25,
+            method: "tools/call",
+            params: {
+              name: "mpy_run_code",
+              arguments: {
+                code: "import time\ntime.sleep(5)",
+                timeoutMs: 500,
+                interruptOnTimeout: false,
+              },
+            },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(bgRunRes.data.stillRunning, true);
+
+    const tListBusy = performance.now();
+    const portsBusyRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 26,
+            method: "tools/call",
+            params: { name: "mpy_list_ports", arguments: { includeMock: true } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    const listBusyMs = performance.now() - tListBusy;
+    assert.ok(listBusyMs < 1500, `Expected fast mpy_list_ports while running, took ${listBusyMs}ms`);
+    assert.ok(portsBusyRes.data.ports.some((p) => p.port === "mock://esp32-mvp"));
+
+    const discBusyRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 27,
+            method: "tools/call",
+            params: { name: "mpy_disconnect", arguments: {} },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(discBusyRes.data.disconnected, true);
+
+    const statusAfterDisc = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          { jsonrpc: "2.0", id: 28, method: "tools/call", params: { name: "mpy_status" } },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(statusAfterDisc.data.connected, false);
+
+    // Reconnect before stdio proxy tests
+    const reconnRes = parseToolJson(
+      (
+        await rpcPost(
+          url,
+          {
+            jsonrpc: "2.0",
+            id: 29,
+            method: "tools/call",
+            params: { name: "mpy_connect", arguments: { port: "mock://esp32-mvp" } },
+          },
+          sessionId
+        )
+      ).json
+    );
+    assert.equal(reconnRes.data.connected, true);
+    console.log("[8e] Non-blocking mpy_list_ports & mpy_disconnect while script running OK");
 
     // 9. Stdio proxy roundtrip & concurrency (no head-of-line blocking) test
     const proxyScript = path.join(rootDir, "dist", "mcp", "mcpStdioProxy.js");
@@ -859,6 +1320,92 @@ async function main() {
     const stdioSnippet = JSON.parse(buildStdioSnippet(process.execPath, proxyScript, url));
     assert.equal(stdioSnippet.mcpServers.mpyflow.command, process.execPath);
 
+    assert.equal(
+      buildClaudeCliCommand(url),
+      `claude mcp add --transport http mpyflow ${url}`
+    );
+    assert.equal(
+      buildCodexCliCommand(url),
+      `codex mcp add mpyflow --url ${url}`
+    );
+
+    // Codex TOML (~/.codex/config.toml) create, surgical upsert, multiline guard & removal
+    const codexNewPath = resolveMcpConfigPath("codex-global", {
+      homeDir: path.join(tmpHome, "fresh"),
+    });
+    assert.equal(
+      codexNewPath,
+      path.join(tmpHome, "fresh", ".codex", "config.toml")
+    );
+    const codexCreateRes = upsertMcpConfigFile(codexNewPath, "codex-global", url);
+    assert.equal(codexCreateRes.created, true);
+    const codexNewContent = fs.readFileSync(codexNewPath, "utf-8");
+    assert.equal(codexNewContent, `[mcp_servers.mpyflow]\nurl = "${url}"\n`);
+
+    const codexExistingPath = resolveMcpConfigPath("codex-global", { homeDir: tmpHome });
+    fs.mkdirSync(path.dirname(codexExistingPath), { recursive: true });
+    const initialToml = [
+      "# keep top comment",
+      'model = "gpt-5"',
+      'prompt = """',
+      "[mcp_servers.mpyflow]",
+      'url = "http://127.0.0.1:9999/fake"',
+      '"""',
+      "",
+      "[mcp_servers.other]",
+      'command = "npx"',
+      "",
+    ].join("\r\n");
+    fs.writeFileSync(codexExistingPath, initialToml, "utf-8");
+
+    const codexUpsert1 = upsertMcpConfigFile(codexExistingPath, "codex-global", url);
+    assert.equal(codexUpsert1.created, false);
+    const afterUpsert1 = fs.readFileSync(codexExistingPath, "utf-8");
+    assert.ok(afterUpsert1.includes("\r\n"), "CRLF line endings must be preserved");
+    assert.ok(afterUpsert1.includes("# keep top comment"));
+    assert.ok(afterUpsert1.includes('model = "gpt-5"'));
+    assert.ok(afterUpsert1.includes('url = "http://127.0.0.1:9999/fake"'));
+    assert.ok(afterUpsert1.includes("[mcp_servers.other]"));
+    assert.ok(afterUpsert1.includes(`[mcp_servers.mpyflow]\r\nurl = "${url}"\r\n`));
+
+    // Add sibling keys & subtable under [mcp_servers.mpyflow], then re-upsert updated URL
+    const withSiblingKeys = afterUpsert1.replace(
+      `[mcp_servers.mpyflow]\r\nurl = "${url}"`,
+      `[mcp_servers.mpyflow]\r\n# mpyflow comment\r\ntool_timeout_sec = 60\r\nurl = "${url}"\r\n\r\n[mcp_servers.mpyflow.http_headers]\r\nX-Test = "1"`
+    );
+    fs.writeFileSync(codexExistingPath, withSiblingKeys, "utf-8");
+    const updatedUrl = "http://127.0.0.1:29999/mcp";
+    upsertMcpConfigFile(codexExistingPath, "codex-global", updatedUrl);
+    const afterUpsert2 = fs.readFileSync(codexExistingPath, "utf-8");
+    assert.ok(afterUpsert2.includes("tool_timeout_sec = 60"));
+    assert.ok(afterUpsert2.includes("# mpyflow comment"));
+    assert.ok(afterUpsert2.includes(`url = "${updatedUrl}"`));
+    assert.ok(!afterUpsert2.includes(`url = "${url}"`));
+    assert.equal(
+      afterUpsert2.split("[mcp_servers.mpyflow]\r\n").length - 1,
+      2,
+      "Must keep multiline string occurrence plus single [mcp_servers.mpyflow] header (no duplicate)"
+    );
+
+    const rmCodex1 = removeMcpConfigEntry(codexExistingPath, "codex-global");
+    assert.equal(rmCodex1.removed, true);
+    const afterCodexRm = fs.readFileSync(codexExistingPath, "utf-8");
+    assert.ok(afterCodexRm.includes("# keep top comment"));
+    assert.ok(afterCodexRm.includes('model = "gpt-5"'));
+    assert.ok(afterCodexRm.includes("[mcp_servers.other]"));
+    assert.ok(afterCodexRm.includes('url = "http://127.0.0.1:9999/fake"'), "Multiline string must stay untouched");
+    assert.ok(!afterCodexRm.includes("tool_timeout_sec = 60"));
+    assert.ok(!afterCodexRm.includes("[mcp_servers.mpyflow.http_headers]"));
+    assert.ok(!afterCodexRm.includes(`url = "${updatedUrl}"`));
+
+    const rmCodex2 = removeMcpConfigEntry(codexExistingPath, "codex-global");
+    assert.equal(rmCodex2.removed, false);
+    const rmCodexMissing = removeMcpConfigEntry(
+      path.join(tmpHome, "missing-codex.toml"),
+      "codex-global"
+    );
+    assert.equal(rmCodexMissing.removed, false);
+
     // removeMcpConfigEntry preserves sibling servers and removes only 'mpyflow'
     const rmRes1 = removeMcpConfigEntry(cursorWsPath, "cursor-workspace");
     assert.equal(rmRes1.removed, true);
@@ -871,8 +1418,8 @@ async function main() {
     const rmMissing = removeMcpConfigEntry(path.join(tmpWs, "nonexistent.json"), "cursor-workspace");
     assert.equal(rmMissing.removed, false);
 
-    assert.equal(stopCalls, 1);
-    console.log("[10] McpConfigWriter (Cursor, VS Code, Antigravity, Windsurf, remove & malformed JSON guard) OK");
+    assert.equal(stopCalls, 2);
+    console.log("[10] McpConfigWriter (Claude/Codex CLI, Codex TOML, Cursor, VS Code, Antigravity, Windsurf, remove & malformed JSON guard) OK");
 
     console.log("\nALL MCP TESTS PASSED.");
   } finally {

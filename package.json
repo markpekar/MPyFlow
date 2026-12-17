@@ -1,8 +1,8 @@
 {
   "name": "mpyflow",
-  "displayName": "MPyFlow — MicroPython IDE (ESP32, Pico, STM32)",
-  "description": "Zero-setup MicroPython IDE + built-in MCP server for VS Code, Cursor, Antigravity, Windsurf, Claude Code, Codex & Copilot (ESP32, Pico, STM32): run, debug REPL/tracebacks, plot, flash.",
-  "version": "0.3.0",
+  "displayName": "MPyFlow — AI-Ready MicroPython IDE (ESP32, Pico, STM32)",
+  "description": "AI-ready MicroPython IDE with built-in MCP server for Claude Code, Codex, Copilot & Gemini: mount /remote, run on ESP32/Pico/STM32, read tracebacks, live REPL/plotter, 1-click flash, zero setup.",
+  "version": "0.4.0",
   "publisher": "markpekar",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -30,17 +30,18 @@
     "stm32",
     "mpremote",
     "repl",
-    "cursor",
-    "antigravity",
-    "windsurf",
     "mcp",
     "ai",
-    "claude",
     "claude-code",
+    "claude",
     "codex",
     "copilot",
     "gemini",
+    "antigravity",
+    "cursor",
+    "windsurf",
     "cline",
+    "serial-plotter",
     "stubs",
     "embedded",
     "iot"
@@ -161,14 +162,56 @@
       {
         "command": "espMpremote.syncToBoard",
         "category": "MPyFlow",
-        "title": "Upload Project to Board — Sync changed local files to connected board",
+        "title": "Upload Project to Board — Preview & sync changed local files to connected board",
         "icon": "$(cloud-upload)",
         "enablement": "espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning"
       },
       {
+        "command": "espMpremote.enableAutoUploadOnSave",
+        "category": "MPyFlow",
+        "title": "Auto-Upload on Save: OFF — Click to enable automatic Ctrl+S upload to board",
+        "icon": "$(sync-ignored)"
+      },
+      {
+        "command": "espMpremote.disableAutoUploadOnSave",
+        "category": "MPyFlow",
+        "title": "Auto-Upload on Save: ON — Click to disable automatic Ctrl+S upload to board",
+        "icon": {
+          "light": "media/auto-upload-on.svg",
+          "dark": "media/auto-upload-on.svg"
+        }
+      },
+      {
+        "command": "espMpremote.toggleAutoUploadOnSave",
+        "category": "MPyFlow",
+        "title": "Toggle Auto-Upload on Save — Switch automatic Ctrl+S upload to connected board",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "espMpremote.deployAsMain",
+        "category": "MPyFlow",
+        "title": "Deploy as main.py — Set this Python file as auto-run /main.py on connected board",
+        "icon": "$(rocket)",
+        "enablement": "espMpremote.hasConnectedDevice"
+      },
+      {
+        "command": "espMpremote.mountWorkspace",
+        "category": "MPyFlow",
+        "title": "Mount Workspace Live (/remote) — Run multi-file local imports without copying to flash",
+        "icon": "$(remote)",
+        "enablement": "espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning"
+      },
+      {
+        "command": "espMpremote.unmountWorkspace",
+        "category": "MPyFlow",
+        "title": "Unmount Workspace (/remote) — Detach live-mounted local folder from board",
+        "icon": "$(debug-disconnect)",
+        "enablement": "espMpremote.hasConnectedDevice && espMpremote.isWorkspaceMounted && !espMpremote.isScriptRunning"
+      },
+      {
         "command": "espMpremote.syncFromBoard",
         "category": "MPyFlow",
-        "title": "Download Board to Project — Sync changed files from connected board to repository",
+        "title": "Download Board to Project — Preview & sync changed files from connected board to repository",
         "icon": "$(cloud-download)",
         "enablement": "espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning"
       },
@@ -292,7 +335,7 @@
       {
         "command": "espMpremote.configureMcp",
         "category": "MPyFlow",
-        "title": "Configure MCP Server for AI Agents (Cursor, Antigravity, Claude Code, Codex, Windsurf, Copilot)",
+        "title": "Configure MCP Server for AI Agents (Claude Code, Codex, Copilot, Antigravity, Cursor, Windsurf)",
         "icon": "$(sparkle)"
       },
       {
@@ -327,8 +370,20 @@
           "when": "espMpremote.hasConnectedDevice"
         },
         {
+          "command": "espMpremote.deployAsMain",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
           "command": "espMpremote.syncToBoard",
           "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.mountWorkspace",
+          "when": "espMpremote.hasConnectedDevice"
+        },
+        {
+          "command": "espMpremote.unmountWorkspace",
+          "when": "espMpremote.hasConnectedDevice && espMpremote.isWorkspaceMounted"
         },
         {
           "command": "espMpremote.syncFromBoard",
@@ -396,6 +451,14 @@
         },
         {
           "command": "espMpremote.runTreeFileDisabled",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.enableAutoUploadOnSave",
+          "when": "false"
+        },
+        {
+          "command": "espMpremote.disableAutoUploadOnSave",
           "when": "false"
         }
       ],
@@ -473,14 +536,34 @@
           "group": "inline@5"
         },
         {
+          "command": "espMpremote.mountWorkspace",
+          "when": "view == espMpremote.explorer && viewItem == section-repo && espMpremote.hasConnectedDevice && !espMpremote.isWorkspaceMounted",
+          "group": "inline@3"
+        },
+        {
+          "command": "espMpremote.unmountWorkspace",
+          "when": "view == espMpremote.explorer && viewItem == section-repo && espMpremote.hasConnectedDevice && espMpremote.isWorkspaceMounted",
+          "group": "inline@3"
+        },
+        {
           "command": "espMpremote.syncToBoard",
           "when": "view == espMpremote.explorer && viewItem == section-repo && espMpremote.hasConnectedDevice",
-          "group": "inline@3"
+          "group": "inline@4"
+        },
+        {
+          "command": "espMpremote.enableAutoUploadOnSave",
+          "when": "view == espMpremote.explorer && viewItem == section-repo && !espMpremote.autoUploadOnSave",
+          "group": "inline@5"
+        },
+        {
+          "command": "espMpremote.disableAutoUploadOnSave",
+          "when": "view == espMpremote.explorer && viewItem == section-repo && espMpremote.autoUploadOnSave",
+          "group": "inline@5"
         },
         {
           "command": "espMpremote.refreshRepo",
           "when": "view == espMpremote.explorer && viewItem == section-repo",
-          "group": "inline@4"
+          "group": "inline@6"
         },
         {
           "command": "espMpremote.initProject",
@@ -488,39 +571,63 @@
           "group": "1_project@1"
         },
         {
+          "command": "espMpremote.mountWorkspace",
+          "when": "view == espMpremote.explorer && viewItem == local-dir && espMpremote.hasConnectedDevice",
+          "group": "1_mount@1"
+        },
+        {
+          "command": "espMpremote.deployAsMain",
+          "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice && (((viewItem == local-file || viewItem == local-file-running) && resourceExtname == .py) || viewItem == device-file-py || viewItem == device-file-running-py)",
+          "group": "1_deploy@1"
+        },
+        {
           "command": "espMpremote.runTreeFile",
-          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == local-file) && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-file-py || viewItem == local-file) && espMpremote.hasConnectedDevice && !espMpremote.isScriptRunning",
           "group": "inline@1"
         },
         {
           "command": "espMpremote.switchTreeFile",
-          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == local-file) && espMpremote.hasConnectedDevice && espMpremote.isScriptRunning",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-file-py || viewItem == local-file) && espMpremote.hasConnectedDevice && espMpremote.isScriptRunning",
           "group": "inline@1"
         },
         {
           "command": "espMpremote.runTreeFileDisabled",
-          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == local-file) && !espMpremote.hasConnectedDevice",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-file-py || viewItem == local-file) && !espMpremote.hasConnectedDevice",
           "group": "inline@1"
         },
         {
           "command": "espMpremote.interrupt",
-          "when": "view == espMpremote.explorer && (viewItem == device-file-running || viewItem == local-file-running) && espMpremote.hasConnectedDevice",
+          "when": "view == espMpremote.explorer && (viewItem == device-file-running || viewItem == device-file-running-py || viewItem == local-file-running) && espMpremote.hasConnectedDevice",
           "group": "inline@1"
         },
         {
           "command": "espMpremote.renameItem",
-          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-dir || viewItem == local-file || viewItem == local-dir)",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-file-py || viewItem == device-dir || viewItem == local-file || viewItem == local-dir)",
           "group": "inline@2"
         },
         {
           "command": "espMpremote.deleteDeviceFile",
-          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-dir)",
+          "when": "view == espMpremote.explorer && (viewItem == device-file || viewItem == device-file-py || viewItem == device-dir)",
           "group": "inline@3"
         },
         {
           "command": "espMpremote.deleteLocalFile",
           "when": "view == espMpremote.explorer && (viewItem == local-file || viewItem == local-dir)",
           "group": "inline@3"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "espMpremote.deployAsMain",
+          "when": "!explorerResourceIsFolder && resourceExtname == .py && espMpremote.hasConnectedDevice",
+          "group": "mpyflow@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "espMpremote.deployAsMain",
+          "when": "editorLangId == python && espMpremote.hasConnectedDevice",
+          "group": "mpyflow@1"
         }
       ],
       "editor/title": [
@@ -626,10 +733,20 @@
           "default": false,
           "description": "Automatically upload saved local workspace files (respecting .mpyignore) to the connected MicroPython board on Ctrl+S."
         },
+        "espMpremote.autoMountOnConnect": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically live-mount the workspace folder at /remote (mpremote mount) when connecting to a board, allowing local multi-file imports without copying to flash."
+        },
+        "espMpremote.autoMountOnRun": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically live-mount the workspace folder at /remote (mpremote mount) before running a local Repository file if not already mounted."
+        },
         "espMpremote.mcp.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Run an embedded localhost MCP (Model Context Protocol) Streamable HTTP server so AI agents (Cursor, Antigravity, Claude Code, OpenAI Codex, Windsurf, Cline, VS Code Copilot) can execute code on the connected board and read REPL/traceback output."
+          "description": "Run an embedded localhost MCP (Model Context Protocol) Streamable HTTP server so AI agents (Claude Code, OpenAI Codex, VS Code Copilot, Antigravity, Cursor, Windsurf, Cline) can execute code on the connected board and read REPL/traceback output."
         },
         "espMpremote.mcp.port": {
           "type": "number",

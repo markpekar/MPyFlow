@@ -8,6 +8,24 @@ export interface SyncStats {
   skipped: number;
 }
 
+export type SyncAction = "create" | "overwrite";
+
+export interface SyncFileChange {
+  localPath: string;
+  remotePath: string;
+  action: SyncAction;
+  sourceSize: number;
+  targetSize: number | null;
+}
+
+export interface SyncPlan {
+  direction: "toBoard" | "fromBoard";
+  workspaceRoot: string;
+  changes: SyncFileChange[];
+  unchanged: string[];
+  knownBoardDirs: Set<string>;
+}
+
 const ALWAYS_IGNORED_PATTERNS = [".git", ".mpyignore"];
 
 const DEFAULT_IGNORE_PATTERNS = [
@@ -162,6 +180,98 @@ async function ensureRemoteDir(
 }
 
 /**
+ * Dry-run planner for uploading workspace files to the connected board (Repository -> On Board).
+ * Compares size first, then SHA-256 hash on equal size to classify each file as create, overwrite, or unchanged.
+ */
+export async function planSyncProjectToBoard(
+  bridge: MpremoteBridge,
+  workspaceRoot: string,
+  onProgress?: (message: string) => void
+): Promise<SyncPlan> {
+  const patterns = loadIgnorePatterns(workspaceRoot);
+  const localFiles = collectLocalFiles(workspaceRoot, patterns).sort((a, b) =>
+    a.remotePath.localeCompare(b.remotePath)
+  );
+
+  onProgress?.("Scanning board filesystem...");
+  const board = await scanBoardTree(bridge, "/");
+
+  const changes: SyncFileChange[] = [];
+  const unchanged: string[] = [];
+
+  for (const file of localFiles) {
+    const content = fs.readFileSync(file.localPath);
+    const remoteSize = board.files.get(file.remotePath);
+
+    if (remoteSize === undefined) {
+      changes.push({
+        localPath: file.localPath,
+        remotePath: file.remotePath,
+        action: "create",
+        sourceSize: content.length,
+        targetSize: null,
+      });
+      continue;
+    }
+
+    if (remoteSize === content.length) {
+      const remoteHash = await bridge.hashFile(file.remotePath);
+      if (remoteHash.exists && remoteHash.sha256 === sha256Hex(content)) {
+        unchanged.push(file.remotePath);
+        continue;
+      }
+    }
+
+    changes.push({
+      localPath: file.localPath,
+      remotePath: file.remotePath,
+      action: "overwrite",
+      sourceSize: content.length,
+      targetSize: remoteSize,
+    });
+  }
+
+  return {
+    direction: "toBoard",
+    workspaceRoot,
+    changes,
+    unchanged,
+    knownBoardDirs: board.dirs,
+  };
+}
+
+/**
+ * Executes a planned upload to the board, optionally restricted to `selectedRemotePaths`.
+ */
+export async function applySyncProjectToBoard(
+  bridge: MpremoteBridge,
+  plan: SyncPlan,
+  selectedRemotePaths?: Iterable<string>,
+  onProgress?: (message: string) => void
+): Promise<SyncStats> {
+  const selectedSet = selectedRemotePaths ? new Set(selectedRemotePaths) : null;
+  const knownDirs = new Set(plan.knownBoardDirs);
+
+  let transferred = 0;
+  let skipped = plan.unchanged.length;
+
+  for (const change of plan.changes) {
+    if (selectedSet && !selectedSet.has(change.remotePath)) {
+      skipped++;
+      continue;
+    }
+    const content = fs.readFileSync(change.localPath);
+    const parentDir = path.posix.dirname(change.remotePath);
+    await ensureRemoteDir(bridge, parentDir, knownDirs);
+    onProgress?.(`Uploading ${change.remotePath}`);
+    await bridge.writeFile(change.remotePath, content);
+    transferred++;
+  }
+
+  return { transferred, skipped };
+}
+
+/**
  * Incrementally upload workspace files to the connected board (Repository -> On Board).
  * Compares size first, then SHA-256 hash on equal size to skip unchanged files.
  * Extra files on the board (such as /lib packages installed via mip) are preserved.
@@ -171,31 +281,95 @@ export async function syncProjectToBoard(
   workspaceRoot: string,
   onProgress?: (message: string) => void
 ): Promise<SyncStats> {
-  const patterns = loadIgnorePatterns(workspaceRoot);
-  const localFiles = collectLocalFiles(workspaceRoot, patterns);
+  const plan = await planSyncProjectToBoard(bridge, workspaceRoot, onProgress);
+  return applySyncProjectToBoard(bridge, plan, undefined, onProgress);
+}
 
+/**
+ * Dry-run planner for downloading board files into the local workspace (On Board -> Repository).
+ * Compares size first, then SHA-256 hash on equal size to classify each file as create, overwrite, or unchanged.
+ */
+export async function planSyncBoardToProject(
+  bridge: MpremoteBridge,
+  workspaceRoot: string,
+  onProgress?: (message: string) => void
+): Promise<SyncPlan> {
   onProgress?.("Scanning board filesystem...");
   const board = await scanBoardTree(bridge, "/");
 
-  let transferred = 0;
-  let skipped = 0;
+  const changes: SyncFileChange[] = [];
+  const unchanged: string[] = [];
 
-  for (const file of localFiles) {
-    const content = fs.readFileSync(file.localPath);
-    const remoteSize = board.files.get(file.remotePath);
+  const sortedEntries = Array.from(board.files.entries()).sort((a, b) => a[0].localeCompare(b[0]));
 
-    if (remoteSize !== undefined && remoteSize === content.length) {
-      const remoteHash = await bridge.hashFile(file.remotePath);
-      if (remoteHash.exists && remoteHash.sha256 === sha256Hex(content)) {
-        skipped++;
+  for (const [remotePath, remoteSize] of sortedEntries) {
+    const relSegments = remotePath.replace(/^\/+/, "").split("/").filter(Boolean);
+    if (relSegments.length === 0) {
+      continue;
+    }
+    const localPath = path.join(workspaceRoot, ...relSegments);
+
+    if (!fs.existsSync(localPath)) {
+      changes.push({
+        localPath,
+        remotePath,
+        action: "create",
+        sourceSize: remoteSize,
+        targetSize: null,
+      });
+      continue;
+    }
+
+    const stat = fs.statSync(localPath);
+    if (stat.isFile() && stat.size === remoteSize) {
+      const remoteHash = await bridge.hashFile(remotePath);
+      if (remoteHash.exists && remoteHash.sha256 === sha256Hex(fs.readFileSync(localPath))) {
+        unchanged.push(remotePath);
         continue;
       }
     }
 
-    const parentDir = path.posix.dirname(file.remotePath);
-    await ensureRemoteDir(bridge, parentDir, board.dirs);
-    onProgress?.(`Uploading ${file.remotePath}`);
-    await bridge.writeFile(file.remotePath, content);
+    changes.push({
+      localPath,
+      remotePath,
+      action: "overwrite",
+      sourceSize: remoteSize,
+      targetSize: stat.isFile() ? stat.size : null,
+    });
+  }
+
+  return {
+    direction: "fromBoard",
+    workspaceRoot,
+    changes,
+    unchanged,
+    knownBoardDirs: board.dirs,
+  };
+}
+
+/**
+ * Executes a planned download from the board, optionally restricted to `selectedRemotePaths`.
+ */
+export async function applySyncBoardToProject(
+  bridge: MpremoteBridge,
+  plan: SyncPlan,
+  selectedRemotePaths?: Iterable<string>,
+  onProgress?: (message: string) => void
+): Promise<SyncStats> {
+  const selectedSet = selectedRemotePaths ? new Set(selectedRemotePaths) : null;
+
+  let transferred = 0;
+  let skipped = plan.unchanged.length;
+
+  for (const change of plan.changes) {
+    if (selectedSet && !selectedSet.has(change.remotePath)) {
+      skipped++;
+      continue;
+    }
+    onProgress?.(`Downloading ${change.remotePath}`);
+    const content = await bridge.readFile(change.remotePath);
+    fs.mkdirSync(path.dirname(change.localPath), { recursive: true });
+    fs.writeFileSync(change.localPath, content);
     transferred++;
   }
 
@@ -211,36 +385,6 @@ export async function syncBoardToProject(
   workspaceRoot: string,
   onProgress?: (message: string) => void
 ): Promise<SyncStats> {
-  onProgress?.("Scanning board filesystem...");
-  const board = await scanBoardTree(bridge, "/");
-
-  let transferred = 0;
-  let skipped = 0;
-
-  for (const [remotePath, remoteSize] of board.files.entries()) {
-    const relSegments = remotePath.replace(/^\/+/, "").split("/").filter(Boolean);
-    if (relSegments.length === 0) {
-      continue;
-    }
-    const localPath = path.join(workspaceRoot, ...relSegments);
-
-    if (fs.existsSync(localPath)) {
-      const stat = fs.statSync(localPath);
-      if (stat.isFile() && stat.size === remoteSize) {
-        const remoteHash = await bridge.hashFile(remotePath);
-        if (remoteHash.exists && remoteHash.sha256 === sha256Hex(fs.readFileSync(localPath))) {
-          skipped++;
-          continue;
-        }
-      }
-    }
-
-    onProgress?.(`Downloading ${remotePath}`);
-    const content = await bridge.readFile(remotePath);
-    fs.mkdirSync(path.dirname(localPath), { recursive: true });
-    fs.writeFileSync(localPath, content);
-    transferred++;
-  }
-
-  return { transferred, skipped };
+  const plan = await planSyncBoardToProject(bridge, workspaceRoot, onProgress);
+  return applySyncBoardToProject(bridge, plan, undefined, onProgress);
 }

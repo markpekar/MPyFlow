@@ -122,6 +122,23 @@ export function registerDeviceCommands(deps: DeviceCommandDeps): vscode.Disposab
               await envController.syncStubsForConnectedPlatform(info.platform);
               await connection.refreshDeviceStats();
 
+              const autoMount = vscode.workspace
+                .getConfiguration("espMpremote")
+                .get<boolean>("autoMountOnConnect", false);
+              const firstWs = vscode.workspace.workspaceFolders?.[0];
+              if (autoMount && firstWs) {
+                try {
+                  const mountRes = await bridge.mountWorkspace(firstWs.uri.fsPath);
+                  logger.log(
+                    `[mount] Auto-mounted '${mountRes.localPath}' at ${mountRes.mountPoint}`
+                  );
+                } catch (mountErr) {
+                  const mountMsg =
+                    mountErr instanceof Error ? mountErr.message : String(mountErr);
+                  logger.log(`[mount] Auto-mount skipped: ${mountMsg}`);
+                }
+              }
+
               vscode.window.showInformationMessage(
                 `Connected to ${info.port} (${info.platform})`
               );
@@ -208,7 +225,8 @@ export function registerDeviceCommands(deps: DeviceCommandDeps): vscode.Disposab
     }),
 
     vscode.commands.registerCommand("espMpremote.hardReset", async () => {
-      if (!bridge.currentPort) {
+      const targetPort = bridge.currentPort;
+      if (!targetPort) {
         return;
       }
       try {
@@ -222,7 +240,7 @@ export function registerDeviceCommands(deps: DeviceCommandDeps): vscode.Disposab
         }
         await bridge.hardReset();
         vscode.window.showInformationMessage(
-          `Hard reset (machine.reset()) sent to ${bridge.currentPort}.`
+          `Hard reset (machine.reset()) sent to ${targetPort}.`
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

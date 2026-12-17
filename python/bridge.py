@@ -11,6 +11,7 @@ and a built-in virtual device (mock://esp32-mvp) for hardware-free testing.
 import base64
 import codecs
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -44,8 +45,13 @@ except Exception:
     TransportExecError = None  # type: ignore
 
 try:
+    import mpremote.transport_serial as mpremote_transport_serial  # type: ignore
     from mpremote.transport_serial import SerialTransport  # type: ignore
+
+    # Force VT_ENABLED=True so SerialIntercept never strips ANSI escapes or blocks on partial reads
+    mpremote_transport_serial.VT_ENABLED = True
 except Exception:
+    mpremote_transport_serial = None  # type: ignore
     SerialTransport = None  # type: ignore
 
 try:
@@ -55,7 +61,12 @@ except Exception:
 
 
 MOCK_PORT = "mock://esp32-mvp"
+MOUNT_POINT = "/remote"
 UART_INTERFERENCE_RPC_CODE = -32010
+
+
+def _is_mount_point_path(norm_path: str) -> bool:
+    return norm_path == MOUNT_POINT or norm_path.startswith(MOUNT_POINT + "/")
 
 _BANNER_RE = re.compile(
     r"(?:\r?\n)?MicroPython [^\r\n]*\r?\n"
@@ -210,6 +221,7 @@ class MockTransport:
         self._stdin_line_buf = ""
         self._bg_lock = threading.Lock()
         self._bg_timers: List[threading.Timer] = []
+        self._mounted_path: Optional[str] = None
         self._globals: Dict[str, Any] = {"__name__": "__main__"}
         self._files: Dict[str, bytes] = {
             "/boot.py": (
@@ -241,8 +253,89 @@ class MockTransport:
             except Exception:
                 pass
 
+    @property
+    def is_mounted(self) -> bool:
+        return getattr(self, "_mounted_path", None) is not None
+
+    def _clear_mounted_modules(self, mounted_path: Optional[str] = None) -> None:
+        target = mounted_path or self._mounted_path
+        if target:
+            norm_root = os.path.normcase(os.path.realpath(target))
+            for name, mod in list(sys.modules.items()):
+                mod_file = getattr(mod, "__file__", None)
+                if not mod_file:
+                    continue
+                try:
+                    norm_mod = os.path.normcase(os.path.realpath(mod_file))
+                    if os.path.commonpath([norm_root, norm_mod]) == norm_root:
+                        del sys.modules[name]
+                except Exception:
+                    continue
+        importlib.invalidate_caches()
+
+    def mount_local(self, local_path: str, unsafe_links: bool = False) -> Dict[str, Any]:
+        if not os.path.exists(local_path):
+            raise FileNotFoundError(f"Directory not found: {local_path}")
+        if not os.path.isdir(local_path):
+            raise NotADirectoryError(f"Not a directory: {local_path}")
+        abs_path = os.path.abspath(local_path)
+        if self._mounted_path is not None:
+            self._clear_mounted_modules(self._mounted_path)
+        self._mounted_path = abs_path
+        importlib.invalidate_caches()
+        return self.mount_status()
+
+    def umount_local(self) -> Dict[str, Any]:
+        if self._mounted_path is not None:
+            self._clear_mounted_modules(self._mounted_path)
+            self._mounted_path = None
+        return self.mount_status()
+
+    def mount_status(self) -> Dict[str, Any]:
+        return {
+            "mounted": self._mounted_path is not None,
+            "localPath": self._mounted_path,
+            "mountPoint": MOUNT_POINT,
+        }
+
+    def _with_mount_context(
+        self, fn: Callable[[], Any], sys_path_prepend: Optional[str] = None
+    ) -> Any:
+        if self._mounted_path is None:
+            return fn()
+        orig_sys_path = list(sys.path)
+        orig_cwd = os.getcwd()
+        orig_dont_write_bytecode = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, self._mounted_path)
+            if sys_path_prepend and sys_path_prepend.startswith(MOUNT_POINT + "/"):
+                rel = sys_path_prepend[len(MOUNT_POINT) + 1 :].strip("/")
+                if rel:
+                    sub_dir = os.path.abspath(os.path.join(self._mounted_path, rel))
+                    norm_root = os.path.normcase(os.path.realpath(self._mounted_path))
+                    try:
+                        norm_sub = os.path.normcase(os.path.realpath(sub_dir))
+                        if (
+                            os.path.isdir(sub_dir)
+                            and os.path.commonpath([norm_root, norm_sub]) == norm_root
+                        ):
+                            sys.path.insert(0, sub_dir)
+                    except Exception:
+                        pass
+            os.chdir(self._mounted_path)
+            return fn()
+        finally:
+            sys.dont_write_bytecode = orig_dont_write_bytecode
+            try:
+                os.chdir(orig_cwd)
+            except Exception:
+                pass
+            sys.path[:] = orig_sys_path
+
     def _reset_vm_state(self) -> None:
         self._cancel_bg_timers()
+        self._clear_mounted_modules()
         self._globals = {"__name__": "__main__"}
 
     def _schedule_bg_print(self, delay_s: float, text: str) -> None:
@@ -320,6 +413,10 @@ class MockTransport:
 
     def write_file(self, path: str, data: bytes) -> None:
         p = self._norm(path)
+        if self.is_mounted and _is_mount_point_path(p):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations."
+            )
         parent = posixpath.dirname(p)
         if parent and parent not in self._dirs:
             self.mkdir(parent)
@@ -327,6 +424,10 @@ class MockTransport:
 
     def rm_file(self, path: str) -> None:
         p = self._norm(path)
+        if self.is_mounted and _is_mount_point_path(p):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations."
+            )
         if p in self._files:
             del self._files[p]
             return
@@ -344,6 +445,10 @@ class MockTransport:
     def rename(self, old_path: str, new_path: str) -> None:
         src = self._norm(old_path)
         dst = self._norm(new_path)
+        if self.is_mounted and (_is_mount_point_path(src) or _is_mount_point_path(dst)):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations."
+            )
         if src == dst:
             return
         if src in self._files:
@@ -368,6 +473,10 @@ class MockTransport:
 
     def mkdir(self, path: str) -> None:
         p = self._norm(path)
+        if self.is_mounted and _is_mount_point_path(p):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations."
+            )
         parts = [seg for seg in p.split("/") if seg]
         cur = ""
         for seg in parts:
@@ -402,6 +511,7 @@ class MockTransport:
         code: str,
         on_output: Optional[Callable[[str], None]] = None,
         soft_reset: bool = False,
+        sys_path_prepend: Optional[str] = None,
     ) -> Tuple[str, str]:
         if soft_reset:
             self._reset_vm_state()
@@ -456,7 +566,10 @@ class MockTransport:
         self._exec_active = True
         try:
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
-                exec(compile(code, "<device>", "exec"), self._globals)
+                self._with_mount_context(
+                    lambda: exec(compile(code, "<device>", "exec"), self._globals),
+                    sys_path_prepend=sys_path_prepend,
+                )
         except KeyboardInterrupt:
             err_buf.write("KeyboardInterrupt\n")
         except Exception:
@@ -473,8 +586,14 @@ class MockTransport:
         code: str,
         on_output: Optional[Callable[[str], None]] = None,
         soft_reset: bool = False,
+        sys_path_prepend: Optional[str] = None,
     ) -> Tuple[str, str, str]:
-        out, err = self.exec_code(code, on_output=on_output, soft_reset=soft_reset)
+        out, err = self.exec_code(
+            code,
+            on_output=on_output,
+            soft_reset=soft_reset,
+            sys_path_prepend=sys_path_prepend,
+        )
         return out, err, ""
 
     def write_repl(self, data: str) -> None:
@@ -512,14 +631,18 @@ class MockTransport:
     def _eval_repl_line(self, line: str) -> Tuple[str, str]:
         out_buf = io.StringIO()
         err_buf = io.StringIO()
+
+        def _do() -> None:
+            try:
+                val = eval(compile(line, "<repl>", "eval"), self._globals)
+                if val is not None:
+                    print(repr(val))
+            except SyntaxError:
+                exec(compile(line, "<repl>", "exec"), self._globals)
+
         try:
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
-                try:
-                    val = eval(compile(line, "<repl>", "eval"), self._globals)
-                    if val is not None:
-                        print(repr(val))
-                except SyntaxError:
-                    exec(compile(line, "<repl>", "exec"), self._globals)
+                self._with_mount_context(_do)
         except Exception:
             err_buf.write(traceback.format_exc())
         return out_buf.getvalue(), err_buf.getvalue()
@@ -531,6 +654,7 @@ class MockTransport:
             self._emit_banner()
 
     def hard_reset(self) -> None:
+        self.umount_local()
         self._reset_vm_state()
         self._on_repl_data("\r\n[MOCK] Hard reset (machine.reset())\r\n")
         self._emit_banner()
@@ -610,7 +734,9 @@ class MockTransport:
 
     def close(self) -> None:
         self._closed = True
+        self._interrupt_event.set()
         self._cancel_bg_timers()
+        self.umount_local()
 
 
 class RealSerialSession:
@@ -621,6 +747,7 @@ class RealSerialSession:
         port: str,
         baudrate: int,
         on_repl_data: Optional[Callable[[str], None]] = None,
+        on_mount_state: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         if SerialTransport is None:
             raise RuntimeError(
@@ -630,7 +757,10 @@ class RealSerialSession:
         self.port = port
         self.baudrate = baudrate
         self._on_repl_data = on_repl_data
+        self._on_mount_state = on_mount_state
         self._pending_repl_leftover = ""
+        self._mounted_path: Optional[str] = None
+        self._mounted_unsafe_links = False
         self._closed = False
         self._write_lock = threading.Lock()
         self.transport = SerialTransport(port, baudrate=baudrate, wait=0)
@@ -638,45 +768,105 @@ class RealSerialSession:
         # (raw-paste 'R\x01', window size, 'OK') never truncate prematurely on
         # slow/busy boards, while still failing quickly if the board stops responding.
         # (read_repl_chunk checks ser.in_waiting first so it never blocks.)
-        if hasattr(self.transport, "serial") and self.transport.serial is not None:
-            self.transport.serial.timeout = 2.0
+        raw = self._raw_serial()
+        if raw is not None:
+            raw.timeout = 2.0
+            raw.write_timeout = 2.0
+
+    @property
+    def is_mounted(self) -> bool:
+        return getattr(self, "_mounted_path", None) is not None
+
+    def _raw_serial(self) -> Any:
+        ser = getattr(self.transport, "serial", None)
+        if ser is None:
+            return None
+        return getattr(ser, "orig_serial", ser)
+
+    def _is_serial_open(self) -> bool:
+        raw = self._raw_serial()
+        return bool(raw is not None and raw.is_open)
+
+    def _close_mount_files(self) -> None:
+        cmd = getattr(self.transport, "cmd", None)
+        data_files = getattr(cmd, "data_files", None)
+        if not isinstance(data_files, list):
+            return
+        for entry in data_files:
+            if entry is not None:
+                try:
+                    entry[0].close()
+                except Exception:
+                    pass
+        data_files.clear()
+
+    def _detach_mount_intercept(self) -> None:
+        self._close_mount_files()
+        ser = getattr(self.transport, "serial", None)
+        if ser is not None and hasattr(ser, "orig_serial"):
+            self.transport.serial = ser.orig_serial
+        if hasattr(self.transport, "mounted"):
+            self.transport.mounted = False
+        raw = self._raw_serial()
+        if raw is not None:
+            try:
+                raw.timeout = 2.0
+                raw.write_timeout = 2.0
+            except Exception:
+                pass
+
+    def _notify_mount_state(self) -> None:
+        if self._on_mount_state:
+            self._on_mount_state(self.mount_status())
+
+    def mount_status(self) -> Dict[str, Any]:
+        return {
+            "mounted": self._mounted_path is not None,
+            "localPath": self._mounted_path,
+            "mountPoint": MOUNT_POINT,
+        }
 
     def _safe_write(self, data: bytes, flush: bool = False) -> None:
         with self._write_lock:
             if self._closed:
                 return
-            ser = getattr(self.transport, "serial", None)
-            if ser is None or not ser.is_open:
+            if not self._is_serial_open():
                 raise SerialException(f"Serial port {self.port} is closed")
+            ser = getattr(self.transport, "serial", None)
             ser.write(data)
             if flush:
-                try:
-                    ser.flush()
-                except Exception:
-                    # On Windows USB-CDC (ESP32-S2/S3/C3), FlushFileBuffers can fail
-                    # transiently while another thread reads; write() already queued bytes.
-                    pass
+                raw = self._raw_serial()
+                if raw is not None:
+                    try:
+                        raw.flush()
+                    except Exception:
+                        # On Windows USB-CDC (ESP32-S2/S3/C3), FlushFileBuffers can fail
+                        # transiently while another thread reads; write() already queued bytes.
+                        pass
 
     def _drain_input(self, max_bytes: int = 65536, max_seconds: float = 0.2) -> None:
-        ser = getattr(self.transport, "serial", None)
-        if ser is None or not ser.is_open:
+        raw = self._raw_serial()
+        if raw is None or not raw.is_open:
             return
+        ser = getattr(self.transport, "serial", None)
+        if ser is not None and hasattr(ser, "buf"):
+            ser.buf = b""
         deadline = time.monotonic() + max_seconds
         total = 0
         while total < max_bytes and time.monotonic() < deadline:
-            n = ser.in_waiting
+            n = raw.in_waiting
             if n <= 0:
                 break
-            chunk = ser.read(min(n, max_bytes - total))
+            chunk = raw.read(min(n, max_bytes - total))
             if not chunk:
                 break
             total += len(chunk)
 
     def _drain_post_raw_repl_stray(self) -> None:
-        ser = getattr(self.transport, "serial", None)
+        raw = self._raw_serial()
         time.sleep(0.02)
-        if ser is not None and ser.is_open and ser.in_waiting > 1:
-            log(f"Draining {ser.in_waiting} stray bytes after enter_raw_repl")
+        if raw is not None and raw.is_open and raw.in_waiting > 1:
+            log(f"Draining {raw.in_waiting} stray bytes after enter_raw_repl")
             self._drain_input(max_seconds=0.15)
             self._safe_write(b"\x01", flush=True)
             self.transport.read_until(
@@ -688,9 +878,9 @@ class RealSerialSession:
     ) -> None:
         """Enter raw REPL reliably even if the board just reset on port open,
         is running a busy main.py loop, has a slow boot.py, or was left in paste/raw-REPL mode."""
-        ser = getattr(self.transport, "serial", None)
-        if ser is not None:
-            ser.timeout = 2.0
+        raw = self._raw_serial()
+        if raw is not None:
+            raw.timeout = 5.0 if self.is_mounted else 2.0
 
         timeouts = (1.5, 2.0, 2.5)
         last_err: Optional[Exception] = None
@@ -699,7 +889,7 @@ class RealSerialSession:
                 timeout_overall = timeouts[min(attempt, len(timeouts) - 1)]
                 if soft_reset:
                     if attempt == 0:
-                        if ser is not None and ser.is_open:
+                        if raw is not None and raw.is_open:
                             self._safe_write(b"\r\x03\x03", flush=True)
                             time.sleep(0.05)
                             self._drain_input()
@@ -708,12 +898,12 @@ class RealSerialSession:
                         )
                     else:
                         # Force-silence high-frequency Timer/BLE UART spammers into raw REPL
-                        if ser is not None and ser.is_open:
+                        if raw is not None and raw.is_open:
                             self._safe_write(b"\r\x03\x03\x01", flush=True)
                             time.sleep(0.05)
                             self._drain_input(max_seconds=0.1)
 
-                    if ser is not None and ser.is_open:
+                    if raw is not None and raw.is_open:
                         self._safe_write(b"\x04", flush=True)
                     sr_data = self.transport.read_until(
                         1, b"soft reboot\r\n", timeout_overall=2.0
@@ -732,7 +922,7 @@ class RealSerialSession:
                     # Slow/blocking boot.py (e.g. Wi-Fi connect): soft reboot already cleared RAM/timers;
                     # interrupt boot.py instead of sending another Ctrl-D.
                     log("Slow/blocking boot.py during soft reset; interrupting boot.py with Ctrl-C")
-                    if ser is not None and ser.is_open:
+                    if raw is not None and raw.is_open:
                         self._safe_write(b"\r\x03\x03", flush=True)
                         time.sleep(0.1)
                         self._drain_input(max_seconds=0.2)
@@ -742,7 +932,7 @@ class RealSerialSession:
                     self._drain_post_raw_repl_stray()
                     return
 
-                if ser is not None and ser.is_open:
+                if raw is not None and raw.is_open:
                     # On later retries, send Ctrl-B first in case the board is stuck in raw REPL
                     if attempt >= 2:
                         self._safe_write(b"\r\x02", flush=True)
@@ -774,10 +964,7 @@ class RealSerialSession:
 
     def _exit_raw_repl_clean(self) -> str:
         """Exit raw REPL via Ctrl-B and drain the boilerplate banner while preserving async output."""
-        if self._closed:
-            return ""
-        ser = getattr(self.transport, "serial", None)
-        if ser is None or not ser.is_open:
+        if self._closed or not self._is_serial_open():
             return ""
         try:
             self.transport.exit_raw_repl()
@@ -788,6 +975,67 @@ class RealSerialSession:
             return strip_friendly_repl_banner(text)
         except Exception:
             return ""
+
+    def _mount_in_raw_repl(self, local_path: str, unsafe_links: bool = False) -> None:
+        if getattr(self.transport, "mounted", False):
+            self._close_mount_files()
+            try:
+                self.transport.exec("import os; os.chdir('/')")
+                self.transport.umount_local()
+            except Exception:
+                self._detach_mount_intercept()
+        self.transport.mount_local(local_path, unsafe_links=unsafe_links)
+        self._mounted_path = local_path
+        self._mounted_unsafe_links = unsafe_links
+
+    def mount_local(self, local_path: str, unsafe_links: bool = False) -> Dict[str, Any]:
+        if not hasattr(self.transport, "mount_local"):
+            raise RuntimeError(
+                "Installed mpremote version does not support mount_local(). Upgrade mpremote."
+            )
+        if not os.path.exists(local_path):
+            raise FileNotFoundError(f"Directory not found: {local_path}")
+        if not os.path.isdir(local_path):
+            raise NotADirectoryError(f"Not a directory: {local_path}")
+        abs_path = os.path.abspath(local_path).rstrip("/\\")
+        if not abs_path:
+            abs_path = os.path.abspath(local_path)
+
+        self._in_raw_repl(
+            lambda: self._mount_in_raw_repl(abs_path, unsafe_links=unsafe_links)
+        )
+        self._notify_mount_state()
+        return self.mount_status()
+
+    def umount_local(self) -> Dict[str, Any]:
+        if self._mounted_path is None and not getattr(self.transport, "mounted", False):
+            return self.mount_status()
+
+        def _do() -> None:
+            try:
+                if getattr(self.transport, "mounted", False):
+                    self._close_mount_files()
+                    try:
+                        self.transport.exec("import os; os.chdir('/')")
+                    except Exception:
+                        pass
+                    self.transport.umount_local()
+            except Exception as exc:
+                if is_serial_disconnect_error(exc):
+                    raise
+                if TransportExecError is None or not isinstance(exc, TransportExecError):
+                    raise
+            finally:
+                self._detach_mount_intercept()
+                self._mounted_path = None
+
+        try:
+            self._in_raw_repl(_do)
+        finally:
+            self._detach_mount_intercept()
+            self._mounted_path = None
+            self._notify_mount_state()
+        return self.mount_status()
 
     def _in_raw_repl(
         self,
@@ -800,8 +1048,21 @@ class RealSerialSession:
         failed = False
         failed_exc: Optional[BaseException] = None
         disconnected = False
+        remount_path = getattr(self, "_mounted_path", None) if soft_reset else None
+        remount_unsafe = getattr(self, "_mounted_unsafe_links", False)
+        if remount_path is not None:
+            self._detach_mount_intercept()
         try:
             self._enter_raw_repl_robust(soft_reset=soft_reset)
+            if remount_path is not None:
+                if os.path.isdir(remount_path):
+                    self._mount_in_raw_repl(remount_path, unsafe_links=remount_unsafe)
+                else:
+                    self._mounted_path = None
+                    self._notify_mount_state()
+                    raise FileNotFoundError(
+                        f"Mounted workspace folder no longer exists: {remount_path}"
+                    )
             return fn()
         except Exception as exc:
             failed = True
@@ -814,8 +1075,7 @@ class RealSerialSession:
             raise
         finally:
             if not disconnected and not self._closed:
-                ser = getattr(self.transport, "serial", None)
-                if failed and ser is not None and ser.is_open:
+                if failed and self._is_serial_open():
                     try:
                         err_msg = str(failed_exc).lower() if failed_exc is not None else ""
                         if "raw paste" in err_msg:
@@ -847,6 +1107,8 @@ class RealSerialSession:
             for entry in entries:
                 # mpremote DirResult(name, st_mode, st_ino, st_size)
                 name = entry.name
+                if self.is_mounted and norm == "/" and name == "remote":
+                    continue
                 is_dir = (entry.st_mode & 0x4000) != 0
                 result.append(
                     {
@@ -884,6 +1146,10 @@ class RealSerialSession:
 
     def write_file(self, path: str, data: bytes) -> None:
         norm = "/" + path.lstrip("/")
+        if self.is_mounted and _is_mount_point_path(norm):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations. Edit files in Repository instead."
+            )
         parent = posixpath.dirname(norm)
 
         def _do() -> None:
@@ -897,6 +1163,10 @@ class RealSerialSession:
         norm = "/" + path.lstrip("/")
         if norm != "/" and norm.endswith("/"):
             norm = norm.rstrip("/")
+        if self.is_mounted and _is_mount_point_path(norm):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations. Edit files in Repository instead."
+            )
 
         def _rm_recursive(p: str) -> None:
             st = self.transport.fs_stat(p)
@@ -914,6 +1184,10 @@ class RealSerialSession:
     def rename(self, old_path: str, new_path: str) -> None:
         src = "/" + old_path.lstrip("/")
         dst = "/" + new_path.lstrip("/")
+        if self.is_mounted and (_is_mount_point_path(src) or _is_mount_point_path(dst)):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations. Edit files in Repository instead."
+            )
         cmd = f"import os\nos.rename({src!r}, {dst!r})\n"
         self._in_raw_repl(lambda: self.transport.exec(cmd))
 
@@ -931,6 +1205,10 @@ class RealSerialSession:
 
     def mkdir(self, path: str) -> None:
         norm = "/" + path.lstrip("/")
+        if self.is_mounted and _is_mount_point_path(norm):
+            raise PermissionError(
+                "Cannot modify mounted local workspace '/remote' via board flash operations. Edit files in Repository instead."
+            )
         self._in_raw_repl(lambda: self._ensure_dir(norm))
 
     def _exec_raw_no_follow_robust(self, code: str) -> None:
@@ -978,8 +1256,34 @@ class RealSerialSession:
         on_output: Optional[Callable[[str], None]] = None,
         soft_reset: bool = False,
         defer_repl_leftover: bool = False,
+        sys_path_prepend: Optional[str] = None,
     ) -> Tuple[str, str]:
         def _do() -> Tuple[str, str]:
+            if self._mounted_path is not None and not soft_reset:
+                try:
+                    has_remote_fs = bool(self.transport.eval('"RemoteFS" in globals()'))
+                except Exception:
+                    has_remote_fs = False
+                if not has_remote_fs:
+                    self._detach_mount_intercept()
+                    if os.path.isdir(self._mounted_path):
+                        self._mount_in_raw_repl(
+                            self._mounted_path, unsafe_links=self._mounted_unsafe_links
+                        )
+                    else:
+                        missing_path = self._mounted_path
+                        self._mounted_path = None
+                        self._notify_mount_state()
+                        raise FileNotFoundError(
+                            f"Mounted workspace folder no longer exists: {missing_path}"
+                        )
+            if sys_path_prepend:
+                self.transport.exec(
+                    "import sys\n"
+                    f"_p = {sys_path_prepend!r}\n"
+                    "if _p not in sys.path: sys.path.insert(0, _p)\n"
+                    "del _p\n"
+                )
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             collected_chunks: List[str] = []
 
@@ -1023,9 +1327,14 @@ class RealSerialSession:
         code: str,
         on_output: Optional[Callable[[str], None]] = None,
         soft_reset: bool = False,
+        sys_path_prepend: Optional[str] = None,
     ) -> Tuple[str, str]:
         return self._exec_code_impl(
-            code, on_output=on_output, soft_reset=soft_reset, defer_repl_leftover=False
+            code,
+            on_output=on_output,
+            soft_reset=soft_reset,
+            defer_repl_leftover=False,
+            sys_path_prepend=sys_path_prepend,
         )
 
     def exec_code_with_repl_tail(
@@ -1033,9 +1342,14 @@ class RealSerialSession:
         code: str,
         on_output: Optional[Callable[[str], None]] = None,
         soft_reset: bool = False,
+        sys_path_prepend: Optional[str] = None,
     ) -> Tuple[str, str, str]:
         out, err = self._exec_code_impl(
-            code, on_output=on_output, soft_reset=soft_reset, defer_repl_leftover=True
+            code,
+            on_output=on_output,
+            soft_reset=soft_reset,
+            defer_repl_leftover=True,
+            sys_path_prepend=sys_path_prepend,
         )
         return out, err, self._pending_repl_leftover
 
@@ -1044,18 +1358,75 @@ class RealSerialSession:
             # Soft reboot inside raw REPL (Ctrl-A -> Ctrl-D) clears RAM/timers/BLE and skips main.py
             self._in_raw_repl(lambda: None, soft_reset=True)
             return
+        if self._mounted_path is not None:
+            remount_path = self._mounted_path
+            remount_unsafe = self._mounted_unsafe_links
+            self._detach_mount_intercept()
+            self._safe_write(b"\x03\x04", flush=True)
+            raw = self._raw_serial()
+            acc = b""
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            deadline = time.monotonic() + 2.5
+            prompt_reached = False
+            while time.monotonic() < deadline and raw is not None and raw.is_open:
+                n = raw.in_waiting
+                if n > 0:
+                    chunk = raw.read(n)
+                    if chunk:
+                        acc += chunk
+                        text = decoder.decode(chunk, final=False)
+                        if text and self._on_repl_data:
+                            self._on_repl_data(text)
+                        if b">>> " in acc:
+                            prompt_reached = True
+                            break
+                else:
+                    time.sleep(0.02)
+            tail = decoder.decode(b"", final=True)
+            if tail and self._on_repl_data:
+                self._on_repl_data(tail)
+            if prompt_reached and os.path.isdir(remount_path):
+                try:
+                    self._enter_raw_repl_robust(soft_reset=False)
+                    self._mount_in_raw_repl(remount_path, unsafe_links=remount_unsafe)
+                    leftover = self._exit_raw_repl_clean()
+                    if leftover and self._on_repl_data:
+                        self._on_repl_data(leftover)
+                    return
+                except Exception as exc:
+                    log(f"Remount after soft_reset failed: {exc}")
+            self._mounted_path = None
+            self._notify_mount_state()
+            return
         self._safe_write(b"\x03\x04", flush=True)
 
     def hard_reset(self) -> None:
+        if self._mounted_path is not None:
+            self._detach_mount_intercept()
+            self._mounted_path = None
+            self._notify_mount_state()
         self._enter_raw_repl_robust()
         try:
-            self.transport.exec_raw_no_follow("import machine; machine.reset()")
-        finally:
+            # Wait briefly for the raw REPL '>' prompt, then send machine.reset()
+            # via standard raw REPL (NOT mpremote's exec_raw_no_follow/raw_paste_write,
+            # whose read_until(1, b"\x04") has a 10s inter-char timeout and no overall
+            # timeout, causing 15s RPC timeouts when the MCU reboots or prints boot logs).
             try:
-                self.transport.exit_raw_repl()
+                self.transport.read_until(1, b">", timeout=0.5, timeout_overall=1.0)
+            except Exception as exc:
+                if is_serial_disconnect_error(exc):
+                    raise
+            self._safe_write(b"import machine; machine.reset()\x04", flush=True)
+            try:
+                self.transport.read_until(1, b"OK", timeout=0.3, timeout_overall=0.5)
             except Exception:
-                # Board may immediately reset USB-CDC before exiting raw REPL
+                # Board may immediately reset USB-CDC before sending 'OK'
                 pass
+        finally:
+            # Do not call exit_raw_repl() after machine.reset(): the MCU is already
+            # rebooting out of raw REPL, and writing Ctrl-B to a resetting USB-CDC
+            # port can stall or inject bytes into the bootloader.
+            self.transport.in_raw_repl = False
 
     def interrupt(self) -> None:
         self._safe_write(b"\x03\x03", flush=False)
@@ -1069,12 +1440,25 @@ class RealSerialSession:
     def read_repl_chunk(self) -> bytes:
         if self._closed:
             return b""
-        ser = getattr(self.transport, "serial", None)
-        if not ser or not ser.is_open:
+        raw = self._raw_serial()
+        if raw is None or not raw.is_open:
             return b""
-        n = ser.in_waiting
+        ser = getattr(self.transport, "serial", None)
+        if ser is not None and hasattr(ser, "orig_serial"):
+            chunks: List[bytes] = []
+            for _ in range(512):
+                avail = ser.inWaiting()
+                if avail > 0:
+                    chunks.append(ser.read(avail))
+                elif raw.in_waiting > 0:
+                    # RemoteFS 0x18 command was serviced inside ser.inWaiting(); keep draining
+                    continue
+                else:
+                    break
+            return b"".join(chunks)
+        n = raw.in_waiting
         if n > 0:
-            return ser.read(n)
+            return raw.read(n)
         return b""
 
     def _parse_last_json_dict(self, out: str) -> Dict[str, Any]:
@@ -1200,10 +1584,20 @@ class RealSerialSession:
         return self._in_raw_repl(_do)
 
     def close(self) -> None:
-        with self._write_lock:
-            if self._closed:
-                return
-            self._closed = True
+        if self._closed:
+            return
+        self._closed = True
+        self._detach_mount_intercept()
+        self._mounted_path = None
+        raw = self._raw_serial()
+        if raw is not None:
+            for fn_name in ("cancel_read", "cancel_write"):
+                fn = getattr(raw, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
         try:
             self.transport.close()
         except Exception:
@@ -1241,6 +1635,7 @@ class BridgeState:
         with self._disconnect_lock:
             sess = self.session
             dropped_port = self.port
+            was_mounted = bool(sess is not None and getattr(sess, "is_mounted", False))
             if sess is None and dropped_port is None:
                 return
             log(f"Unexpected disconnect on {dropped_port}: {reason}")
@@ -1261,6 +1656,11 @@ class BridgeState:
                 "device/state",
                 {"state": "offline", "port": dropped_port, "unexpected": True},
             )
+            if was_mounted:
+                send_notification(
+                    "mount/state",
+                    {"mounted": False, "localPath": None, "mountPoint": MOUNT_POINT},
+                )
 
     def _repl_loop(self) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -1291,6 +1691,23 @@ class BridgeState:
 
 
 state = BridgeState()
+
+
+def _close_session_bounded(sess: Any, timeout: float = 1.5) -> bool:
+    """Close a device session in a daemon thread so a wedged serial driver cannot block main()."""
+    if sess is None:
+        return True
+
+    def _closer() -> None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_closer, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    return not t.is_alive()
 
 
 def list_available_ports(include_mock: bool = True) -> List[Dict[str, Any]]:
@@ -1345,14 +1762,21 @@ def dispatch_request(req: Dict[str, Any]) -> None:
             baudrate = int(params.get("baudrate", 115200))
 
             state.stop_repl_reader()
+            was_mounted = False
             with port_lock:
                 if state.session is not None:
+                    was_mounted = bool(getattr(state.session, "is_mounted", False))
                     try:
                         state.session.close()
                     except Exception:
                         pass
                     state.session = None
                     state.port = None
+                if was_mounted:
+                    send_notification(
+                        "mount/state",
+                        {"mounted": False, "localPath": None, "mountPoint": MOUNT_POINT},
+                    )
 
                 if port == MOCK_PORT:
                     state.session = MockTransport(
@@ -1367,6 +1791,7 @@ def dispatch_request(req: Dict[str, Any]) -> None:
                         on_repl_data=lambda data: send_notification(
                             "repl/data", {"data": data}
                         ),
+                        on_mount_state=lambda st: send_notification("mount/state", st),
                     )
                 state.port = port
 
@@ -1377,14 +1802,22 @@ def dispatch_request(req: Dict[str, Any]) -> None:
 
         if method == "device/disconnect":
             state.stop_repl_reader()
-            with port_lock:
-                if state.session is not None:
-                    try:
-                        state.session.close()
-                    except Exception:
-                        pass
-                state.session = None
-                state.port = None
+            was_mounted = False
+            with state._disconnect_lock:
+                with port_lock:
+                    if state.session is not None:
+                        was_mounted = bool(getattr(state.session, "is_mounted", False))
+                        try:
+                            state.session.close()
+                        except Exception:
+                            pass
+                    state.session = None
+                    state.port = None
+            if was_mounted:
+                send_notification(
+                    "mount/state",
+                    {"mounted": False, "localPath": None, "mountPoint": MOUNT_POINT},
+                )
             state.set_state("offline")
             send_result(req_id, {"disconnected": True})
             return
@@ -1401,8 +1834,24 @@ def dispatch_request(req: Dict[str, Any]) -> None:
                 sess.soft_reset(skip_main=skip_main)
                 result = {"ok": True}
             elif method == "device/hardReset":
+                was_mock_mounted = isinstance(sess, MockTransport) and sess.is_mounted
                 sess.hard_reset()
+                if was_mock_mounted:
+                    send_notification(
+                        "mount/state",
+                        {"mounted": False, "localPath": None, "mountPoint": MOUNT_POINT},
+                    )
                 result = {"ok": True}
+            elif method == "mount/start":
+                local_path = str(params["path"])
+                unsafe_links = bool(params.get("unsafeLinks", False))
+                result = sess.mount_local(local_path, unsafe_links=unsafe_links)
+                if isinstance(sess, MockTransport):
+                    send_notification("mount/state", result)
+            elif method == "mount/stop":
+                result = sess.umount_local()
+                if isinstance(sess, MockTransport):
+                    send_notification("mount/state", result)
             elif method == "fs/ls":
                 path = str(params.get("path", "/"))
                 result = {"entries": sess.listdir(path)}
@@ -1473,6 +1922,8 @@ def dispatch_request(req: Dict[str, Any]) -> None:
             elif method == "exec/run":
                 code = str(params["code"])
                 soft_reset = bool(params.get("softReset", False))
+                raw_prepend = params.get("sysPathPrepend")
+                sys_path_prepend = str(raw_prepend) if raw_prepend else None
                 state.exec_active = True
                 state.set_state("busy")
                 disconnected = False
@@ -1481,6 +1932,7 @@ def dispatch_request(req: Dict[str, Any]) -> None:
                         code,
                         on_output=lambda chunk: send_notification("exec/output", {"data": chunk}),
                         soft_reset=soft_reset,
+                        sys_path_prepend=sys_path_prepend,
                     )
                 except Exception as exc:
                     disconnected = is_serial_disconnect_error(exc)
@@ -1538,6 +1990,30 @@ def main() -> None:
         req_id = msg.get("id")
 
         # Out-of-band fast paths (do not wait behind queued exec/fs commands)
+        if method == "ports/list":
+            include_mock = bool(params.get("includeMock", True))
+
+            def _list_ports_job(rid: Any = req_id, inc_mock: bool = include_mock) -> None:
+                try:
+                    send_result(rid, {"ports": list_available_ports(inc_mock)})
+                except Exception as exc:
+                    if rid is not None:
+                        send_error(rid, -32000, str(exc))
+
+            threading.Thread(target=_list_ports_job, daemon=True).start()
+            continue
+
+        if method == "mount/status":
+            sess = state.session
+            if sess is None:
+                send_result(
+                    req_id,
+                    {"mounted": False, "localPath": None, "mountPoint": MOUNT_POINT},
+                )
+            else:
+                send_result(req_id, sess.mount_status())
+            continue
+
         if method == "repl/write":
             sess = state.session
             if sess is not None:
@@ -1546,6 +2022,11 @@ def main() -> None:
                     if state.exec_active:
                         # Feed interactive input() or Ctrl+C directly to the running script
                         sess.write_stdin(data)
+                    elif "\x04" in data and getattr(sess, "is_mounted", False):
+                        # Soft reset via worker thread so mounted /remote cleanly remounts/unmounts
+                        cmd_queue.put(
+                            {"jsonrpc": "2.0", "method": "device/softReset", "params": {"skipMain": False}}
+                        )
                     elif port_lock.acquire(timeout=0.05):
                         try:
                             if state.session is sess:
@@ -1556,6 +2037,40 @@ def main() -> None:
                     log(f"repl/write error: {exc}")
                     if is_serial_disconnect_error(exc) and isinstance(sess, RealSerialSession):
                         state.handle_unexpected_disconnect(f"repl/write failed: {exc}")
+            continue
+
+        if method == "device/disconnect":
+            state.stop_repl_reader()
+            was_mounted = False
+            sess = None
+            acquired = port_lock.acquire(timeout=0.3)
+            try:
+                with state._disconnect_lock:
+                    sess = state.session
+                    if sess is not None:
+                        was_mounted = bool(getattr(sess, "is_mounted", False))
+                    state.session = None
+                    state.port = None
+            finally:
+                if acquired:
+                    port_lock.release()
+            closed_cleanly = _close_session_bounded(sess, timeout=1.5) if sess is not None else True
+            if acquired:
+                worker_released = True
+            else:
+                reacquired = port_lock.acquire(timeout=0.5)
+                if reacquired:
+                    port_lock.release()
+                worker_released = reacquired
+            worker_stuck = (not closed_cleanly) or (not worker_released)
+            if was_mounted:
+                send_notification(
+                    "mount/state",
+                    {"mounted": False, "localPath": None, "mountPoint": MOUNT_POINT},
+                )
+            state.set_state("offline")
+            if req_id is not None:
+                send_result(req_id, {"disconnected": True, "workerStuck": worker_stuck})
             continue
 
         if method == "device/interrupt":

@@ -116,6 +116,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // Initialize state & listeners only after all controllers and providers are constructed
   execution.setScriptRunning(false);
   connection.initialize();
+  autoUpload.syncContext();
 
   context.subscriptions.push(
     logger,
@@ -134,6 +135,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     boardCache.registerSaveListener(),
     autoUpload.registerSaveListener(),
+    autoUpload.registerConfigListener(),
+    ...autoUpload.registerCommands(),
     execution.registerTerminalCloseListener(),
     vscode.workspace.registerFileSystemProvider(MPREMOTE_FS_SCHEME, deviceFsProvider, {
       isCaseSensitive: true,

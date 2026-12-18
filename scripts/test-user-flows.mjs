@@ -59,6 +59,8 @@ let nextSaveDialogUri = null;
 let nextOpenDialogUris = undefined;
 let clipboardText = "";
 let registeredMcpProviders = {};
+let mockExtensionInstalled = true;
+let treeViewVisibilityListeners = [];
 
 const mockVscode = {
   EventEmitter: class {
@@ -132,7 +134,7 @@ const mockVscode = {
         },
       },
       extensions: {
-        getExtension: () => ({ id: "ms-python.python" }),
+        getExtension: () => (mockExtensionInstalled ? { id: "ms-python.python" } : undefined),
       },
       workspace: {
         getConfiguration: () => ({
@@ -191,7 +193,13 @@ const mockVscode = {
         }),
         createTreeView: (_id, opts) => {
           treeViewOpts = opts;
-          return { dispose: () => {} };
+          return {
+            onDidChangeVisibility: (fn) => {
+              treeViewVisibilityListeners.push(fn);
+              return { dispose: () => {} };
+            },
+            dispose: () => {},
+          };
         },
         createStatusBarItem: () => statusBarItem,
         setStatusBarMessage: (msg) => {
@@ -1433,6 +1441,190 @@ async function run() {
     await commands["espMpremote.disconnectDevice"]();
     console.log("[Flow 17] Mount Workspace Live (/remote), smart ImportError/ENOENT hints, Always Auto-Mount & auto-upload skip OK");
 
+    // Flow 18: Workspace guard (.vscode/settings.json & checkPythonExtension) + v0.4.1 manifest checks
+    const v041Pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf-8"));
+    assert.ok(!v041Pkg.displayName.includes("AI-Ready"), "displayName must not contain AI-Ready");
+    assert.ok(v041Pkg.keywords.length <= 30, `keywords must be <= 30, got ${v041Pkg.keywords.length}`);
+    assert.ok(v041Pkg.description.length <= 200, `description must be <= 200 chars, got ${v041Pkg.description.length}`);
+    const viewTitleMenus = v041Pkg.contributes?.menus?.["view/title"] ?? [];
+    for (const cmdId of ["espMpremote.configureMcp", "espMpremote.showMcpStatus"]) {
+      const entry = viewTitleMenus.find((m) => m.command === cmdId && m.when === "view == espMpremote.explorer");
+      assert.ok(entry, `${cmdId} must be in view/title overflow menu for espMpremote.explorer`);
+      assert.ok(!String(entry.group ?? "").startsWith("navigation"), `${cmdId} must not be in navigation toolbar group`);
+    }
+
+    const { EnvController } = require(path.join(rootDir, "dist", "env", "EnvController.js"));
+    const guardTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "esp-flow18-"));
+    const prevFolders18 = mockWorkspaceFolders;
+    const prevExtInstalled = mockExtensionInstalled;
+    const prevAutoIntelliSense = configOverrides.autoConfigureIntelliSense;
+    try {
+      const plainWs = path.join(guardTmpRoot, "django-app");
+      const mpyWs = path.join(guardTmpRoot, "pico-proj");
+      const storageDir = path.join(guardTmpRoot, "storage");
+      const fakeVenvDir = path.join(storageDir, "venv");
+      const fakeTypingsRoot = path.join(storageDir, "typings");
+      const fakeStubsDir = path.join(fakeTypingsRoot, "micropython-stdlib-stubs");
+      const fakePy = getVenvPythonPath(fakeVenvDir);
+      fs.mkdirSync(plainWs, { recursive: true });
+      fs.mkdirSync(mpyWs, { recursive: true });
+      fs.mkdirSync(path.dirname(fakePy), { recursive: true });
+      fs.mkdirSync(fakeStubsDir, { recursive: true });
+      fs.writeFileSync(path.join(plainWs, "views.py"), "def index(): pass\n", "utf-8");
+      fs.writeFileSync(path.join(mpyWs, "boot.py"), "# MicroPython boot\n", "utf-8");
+      fs.writeFileSync(fakePy, "", "utf-8");
+      fs.writeFileSync(
+        path.join(fakeVenvDir, ".esp-mpremote-env.json"),
+        JSON.stringify({ version: 2, createdAt: new Date().toISOString() }),
+        "utf-8"
+      );
+
+      const wsStateMap = new Map();
+      const globalStateMap = new Map();
+      const guardCtx = {
+        globalStorageUri: { fsPath: storageDir },
+        globalState: {
+          get: (k, d) => (globalStateMap.has(k) ? globalStateMap.get(k) : d),
+          update: async (k, v) => {
+            globalStateMap.set(k, v);
+          },
+        },
+        workspaceState: {
+          get: (k, d) => (wsStateMap.has(k) ? wsStateMap.get(k) : d),
+          update: async (k, v) => {
+            wsStateMap.set(k, v);
+          },
+        },
+      };
+      const fakeStatusUpdates = [];
+      const fakeEnvCtrl = new EnvController(
+        guardCtx,
+        { restart: () => {}, currentPort: null, connectionState: "offline" },
+        { log: () => {} },
+        { writePyrightConfig: () => {} },
+        { setInitializing: () => {}, refreshDevices: async () => {} },
+        (text) => {
+          if (text) fakeStatusUpdates.push(text);
+        }
+      );
+
+      // 18a. Ordinary Python repo on startup: no settings.json created & no ms-python.python prompt
+      mockWorkspaceFolders = [{ name: "django-app", uri: { fsPath: plainWs } }];
+      mockExtensionInstalled = false;
+      infoMessages.length = 0;
+      await fakeEnvCtrl.startBridgeAndCheckDevices();
+      await fakeEnvCtrl.checkPythonExtension();
+      assert.equal(
+        fs.existsSync(path.join(plainWs, ".vscode", "settings.json")),
+        false,
+        "Ordinary Python repo .vscode/settings.json must NOT be created on startup"
+      );
+      assert.equal(
+        infoMessages.some((m) => m.message.includes("Install the Python extension")),
+        false,
+        "Must NOT prompt for ms-python.python in ordinary Python repo on startup"
+      );
+      assert.ok(
+        fakeStatusUpdates.some((t) => t.includes("MPyFlow: Checking devices...")),
+        `Expected MPyFlow status prefix, got: ${JSON.stringify(fakeStatusUpdates)}`
+      );
+
+      // 18b. Multi-root startup without workspace marker configures ONLY MicroPython folder
+      mockWorkspaceFolders = [
+        { name: "django-app", uri: { fsPath: plainWs } },
+        { name: "pico-proj", uri: { fsPath: mpyWs } },
+      ];
+      await fakeEnvCtrl.startBridgeAndCheckDevices();
+      assert.equal(
+        fs.existsSync(path.join(plainWs, ".vscode", "settings.json")),
+        false,
+        "Plain folder in multi-root workspace must remain untouched on startup"
+      );
+      assert.equal(
+        fs.existsSync(path.join(mpyWs, ".vscode", "settings.json")),
+        true,
+        "MicroPython folder (with boot.py) must be auto-configured on startup"
+      );
+
+      // 18c. Explicit connect (syncStubsForConnectedPlatform) respects autoConfigureIntelliSense=false while saving marker
+      mockWorkspaceFolders = [{ name: "django-app", uri: { fsPath: plainWs } }];
+      configOverrides.autoConfigureIntelliSense = false;
+      await fakeEnvCtrl.syncStubsForConnectedPlatform("custom-mcu");
+      assert.equal(
+        wsStateMap.get(EnvController.WORKSPACE_MARKER_KEY),
+        true,
+        "Connecting a board must save workspaceState marker"
+      );
+      assert.equal(
+        fs.existsSync(path.join(plainWs, ".vscode", "settings.json")),
+        false,
+        "Must respect autoConfigureIntelliSense=false on connect"
+      );
+
+      // 18d. Explicit connect with autoConfigureIntelliSense=true configures settings.json & prompts once for Python ext
+      configOverrides.autoConfigureIntelliSense = true;
+      infoMessages.length = 0;
+      await fakeEnvCtrl.syncStubsForConnectedPlatform("custom-mcu");
+      await waitFor(() =>
+        infoMessages.some((m) => m.message.includes("Install the Python extension"))
+      );
+      assert.equal(
+        fs.existsSync(path.join(plainWs, ".vscode", "settings.json")),
+        true,
+        "Connecting a board with autoConfigureIntelliSense=true must configure settings.json"
+      );
+      assert.equal(
+        infoMessages.filter((m) => m.message.includes("Install the Python extension")).length,
+        1,
+        "Must prompt for ms-python.python once on connect"
+      );
+      await fakeEnvCtrl.checkPythonExtension(true);
+      assert.equal(
+        infoMessages.filter((m) => m.message.includes("Install the Python extension")).length,
+        1,
+        "Must NOT re-prompt for ms-python.python multiple times in the same session"
+      );
+
+      // 18e. Next startup with saved workspace marker auto-configures the workspace
+      fs.rmSync(path.join(plainWs, ".vscode"), { recursive: true, force: true });
+      await fakeEnvCtrl.startBridgeAndCheckDevices();
+      assert.equal(
+        fs.existsSync(path.join(plainWs, ".vscode", "settings.json")),
+        true,
+        "Workspace with saved marker must be configured automatically on next startup"
+      );
+
+      // 18f. Verify view visibility listener prompts once when MPyFlow sidebar opens
+      const plainWs2 = path.join(guardTmpRoot, "flask-app");
+      fs.mkdirSync(plainWs2, { recursive: true });
+      mockWorkspaceFolders = [{ name: "flask-app", uri: { fsPath: plainWs2 } }];
+      const prevExtState = mockExtensionInstalled;
+      mockExtensionInstalled = false;
+      infoMessages.length = 0;
+      assert.ok(treeViewVisibilityListeners.length > 0, "Expected visibility listener on explorer tree view");
+      for (const listener of treeViewVisibilityListeners) {
+        listener({ visible: true });
+      }
+      await waitFor(() =>
+        infoMessages.some((m) => m.message.includes("Install the Python extension"))
+      );
+      assert.ok(
+        infoMessages.some((m) => m.message.includes("Install the Python extension")),
+        "Opening MPyFlow sidebar must prompt once for ms-python.python when not installed"
+      );
+      mockExtensionInstalled = prevExtState;
+    } finally {
+      mockWorkspaceFolders = prevFolders18;
+      mockExtensionInstalled = prevExtInstalled;
+      if (prevAutoIntelliSense === undefined) {
+        delete configOverrides.autoConfigureIntelliSense;
+      } else {
+        configOverrides.autoConfigureIntelliSense = prevAutoIntelliSense;
+      }
+      fs.rmSync(guardTmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+    console.log("[Flow 18] Workspace guard (.vscode/settings.json & Python ext prompt) + v0.4.1 manifest OK");
+
     // Flow 9: Graceful deactivate (no 'Channel has been closed' errors)
     for (const sub of ctx.subscriptions) {
       sub.dispose();
@@ -1441,7 +1633,7 @@ async function run() {
     assert.equal(errorMessages.length, 0, `Unexpected error toasts: ${errorMessages.join("; ")}`);
     console.log("[Flow 9] Graceful deactivate with zero errors OK");
 
-    console.log("\nALL 17 USER-FLOW TESTS PASSED.");
+    console.log("\nALL 18 USER-FLOW TESTS PASSED.");
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

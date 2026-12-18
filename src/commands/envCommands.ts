@@ -8,12 +8,14 @@ export function registerEnvCommands(envController: EnvController): vscode.Dispos
     }),
 
     vscode.commands.registerCommand("espMpremote.configureIntelliSense", async () => {
+      await envController.markMicroPythonWorkspace();
       if (!envController.env) {
         await envController.setupLocalEnvAndStartBridge(false);
       }
       if (envController.env) {
         envController.applyIntelliSenseToWorkspaces(envController.env, true);
       }
+      void envController.checkPythonExtension(true);
     }),
 
     vscode.commands.registerCommand("espMpremote.selectBoardStubs", async () => {

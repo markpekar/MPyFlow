@@ -66,6 +66,15 @@ export function activate(context: vscode.ExtensionContext): void {
     canSelectMany: true,
     showCollapseAll: true,
   });
+  if (typeof explorerTreeView.onDidChangeVisibility === "function") {
+    context.subscriptions.push(
+      explorerTreeView.onDidChangeVisibility((e) => {
+        if (e.visible) {
+          void envController.checkPythonExtension(true);
+        }
+      })
+    );
+  }
 
   const connection = new ConnectionController(bridge, logger, {
     onDisconnected: () => execution.setScriptRunning(false),

@@ -1,8 +1,8 @@
 {
   "name": "mpyflow",
-  "displayName": "MPyFlow — AI-Ready MicroPython IDE (ESP32, Pico, STM32)",
-  "description": "AI-ready MicroPython IDE with built-in MCP server for Claude Code, Codex, Copilot & Gemini: mount /remote, run on ESP32/Pico/STM32, read tracebacks, live REPL/plotter, 1-click flash, zero setup.",
-  "version": "0.4.0",
+  "displayName": "MPyFlow — MicroPython IDE (ESP32, Pico, STM32)",
+  "description": "Zero-setup MicroPython IDE powered by mpremote (ESP32, Pico, STM32): live /remote mount, REPL & Serial Plotter, 1-click flasher, auto Pylance stubs, plus built-in local MCP server.",
+  "version": "0.4.1",
   "publisher": "markpekar",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -21,30 +21,34 @@
   "keywords": [
     "micropython",
     "esp32",
+    "esp32-s3",
+    "esp32-c3",
+    "esp32-c6",
+    "esp8266",
     "pico",
+    "pico-w",
     "rp2040",
     "rp2350",
-    "raspberry-pi-pico",
-    "esp32-s3",
-    "esp8266",
     "stm32",
+    "pyboard",
+    "microcontroller",
+    "embedded",
     "mpremote",
     "repl",
+    "serial",
+    "serial-plotter",
+    "esptool",
+    "firmware",
+    "flash",
+    "thonny",
+    "pymakr",
     "mcp",
-    "ai",
     "claude-code",
-    "claude",
     "codex",
     "copilot",
-    "gemini",
-    "antigravity",
     "cursor",
     "windsurf",
-    "cline",
-    "serial-plotter",
-    "stubs",
-    "embedded",
-    "iot"
+    "antigravity"
   ],
   "engines": {
     "vscode": "^1.85.0"
@@ -482,6 +486,16 @@
           "command": "espMpremote.hardReset",
           "when": "view == espMpremote.explorer && espMpremote.hasConnectedDevice",
           "group": "navigation@4"
+        },
+        {
+          "command": "espMpremote.configureMcp",
+          "when": "view == espMpremote.explorer",
+          "group": "9_mcp@1"
+        },
+        {
+          "command": "espMpremote.showMcpStatus",
+          "when": "view == espMpremote.explorer",
+          "group": "9_mcp@2"
         }
       ],
       "view/item/context": [

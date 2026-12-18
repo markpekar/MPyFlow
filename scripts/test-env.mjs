@@ -14,9 +14,10 @@ const {
   ensureStubsPackage,
   resolveStubsPackageForPlatform,
 } = require(path.join(rootDir, "dist", "env", "EnvironmentManager.js"));
-const { configureWorkspaceMicroPythonIntelliSense } = require(
-  path.join(rootDir, "dist", "env", "IntelliSenseConfigurator.js")
-);
+const {
+  configureWorkspaceMicroPythonIntelliSense,
+  isMicroPythonWorkspaceFolder,
+} = require(path.join(rootDir, "dist", "env", "IntelliSenseConfigurator.js"));
 const { MpremoteBridge } = require(
   path.join(rootDir, "dist", "bridge", "MpremoteBridge.js")
 );
@@ -139,6 +140,78 @@ async function main() {
     assert.equal(corruptRes.skipped, true);
     assert.equal(fs.readFileSync(switched.settingsPath, "utf-8"), corruptRaw);
     console.log("[OK] Unparseable .vscode/settings.json skipped safely without data loss.");
+
+    // 6. Verify MicroPython workspace recognition guard (ordinary Python vs MicroPython markers)
+    const guardBase = fs.mkdtempSync(path.join(os.tmpdir(), "esp-guard-"));
+    try {
+      const plainPyDir = path.join(guardBase, "plain-python");
+      const mpyIgnoreDir = path.join(guardBase, "has-mpyignore");
+      const bootPyDir = path.join(guardBase, "has-boot");
+      const managedStubDir = path.join(guardBase, "has-managed-stub");
+      const managedExtraDir = path.join(guardBase, "has-managed-extra");
+      const managedTypeshedDir = path.join(guardBase, "has-managed-typeshed");
+      const unrelatedCfgDir = path.join(guardBase, "unrelated-settings");
+      const prefixCollisionDir = path.join(guardBase, "prefix-collision");
+      for (const d of [
+        plainPyDir,
+        mpyIgnoreDir,
+        bootPyDir,
+        managedStubDir,
+        managedExtraDir,
+        managedTypeshedDir,
+        unrelatedCfgDir,
+        prefixCollisionDir,
+      ]) {
+        fs.mkdirSync(d, { recursive: true });
+      }
+      fs.writeFileSync(path.join(plainPyDir, "app.py"), "print('hi')\n", "utf-8");
+      fs.writeFileSync(path.join(mpyIgnoreDir, ".mpyignore"), "*.log\n", "utf-8");
+      fs.writeFileSync(path.join(bootPyDir, "boot.py"), "# boot\n", "utf-8");
+
+      const rootNorm = env.typingsRootDir.replace(/\\/g, "/");
+      fs.mkdirSync(path.join(managedStubDir, ".vscode"), { recursive: true });
+      fs.writeFileSync(
+        path.join(managedStubDir, ".vscode", "settings.json"),
+        `{\n  // managed JSONC\n  "python.analysis.stubPath": "${rootNorm}/micropython-esp32-stubs",\n}\n`,
+        "utf-8"
+      );
+      fs.mkdirSync(path.join(managedExtraDir, ".vscode"), { recursive: true });
+      fs.writeFileSync(
+        path.join(managedExtraDir, ".vscode", "settings.json"),
+        JSON.stringify({ "python.analysis.extraPaths": [env.stubsDir] }),
+        "utf-8"
+      );
+      fs.mkdirSync(path.join(managedTypeshedDir, ".vscode"), { recursive: true });
+      fs.writeFileSync(
+        path.join(managedTypeshedDir, ".vscode", "settings.json"),
+        JSON.stringify({ "python.analysis.typeshedPaths": [env.stubsDir] }),
+        "utf-8"
+      );
+      fs.mkdirSync(path.join(unrelatedCfgDir, ".vscode"), { recursive: true });
+      fs.writeFileSync(
+        path.join(unrelatedCfgDir, ".vscode", "settings.json"),
+        JSON.stringify({ "python.analysis.stubPath": "./typings", "python.analysis.extraPaths": ["./src"] }),
+        "utf-8"
+      );
+      fs.mkdirSync(path.join(prefixCollisionDir, ".vscode"), { recursive: true });
+      fs.writeFileSync(
+        path.join(prefixCollisionDir, ".vscode", "settings.json"),
+        JSON.stringify({ "python.analysis.stubPath": `${rootNorm}-other/micropython-esp32-stubs` }),
+        "utf-8"
+      );
+
+      assert.equal(isMicroPythonWorkspaceFolder(plainPyDir, env.typingsRootDir), false);
+      assert.equal(isMicroPythonWorkspaceFolder(unrelatedCfgDir, env.typingsRootDir), false);
+      assert.equal(isMicroPythonWorkspaceFolder(prefixCollisionDir, env.typingsRootDir), false);
+      assert.equal(isMicroPythonWorkspaceFolder(mpyIgnoreDir, env.typingsRootDir), true);
+      assert.equal(isMicroPythonWorkspaceFolder(bootPyDir, env.typingsRootDir), true);
+      assert.equal(isMicroPythonWorkspaceFolder(managedStubDir, env.typingsRootDir), true);
+      assert.equal(isMicroPythonWorkspaceFolder(managedExtraDir, env.typingsRootDir), true);
+      assert.equal(isMicroPythonWorkspaceFolder(managedTypeshedDir, env.typingsRootDir), true);
+      console.log("[OK] isMicroPythonWorkspaceFolder() distinguishes plain Python vs MicroPython repos.");
+    } finally {
+      fs.rmSync(guardBase, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpWorkspace, { recursive: true, force: true });
   }

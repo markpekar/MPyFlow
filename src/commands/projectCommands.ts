@@ -90,9 +90,14 @@ export function registerProjectCommands(deps: ProjectCommandDeps): vscode.Dispos
         overwriteMain
       );
 
-      if (envController.env) {
-        envController.applyIntelliSenseToWorkspaces(envController.env, false);
+      await envController.markMicroPythonWorkspace();
+      const autoIntelliSense = vscode.workspace
+        .getConfiguration("espMpremote")
+        .get<boolean>("autoConfigureIntelliSense", true);
+      if (envController.env && autoIntelliSense) {
+        envController.applyIntelliSenseToWorkspaces(envController.env, false, [targetFolder]);
       }
+      void envController.checkPythonExtension(true);
 
       explorerProvider.refreshViewOnly();
 

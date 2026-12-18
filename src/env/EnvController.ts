@@ -16,15 +16,21 @@ import {
   resolveStubsPackageForPlatform,
   SUPPORTED_STUBS_PACKAGES,
 } from "./EnvironmentManager";
-import { configureWorkspaceMicroPythonIntelliSense } from "./IntelliSenseConfigurator";
+import {
+  configureWorkspaceMicroPythonIntelliSense,
+  isMicroPythonWorkspaceFolder,
+} from "./IntelliSenseConfigurator";
 
 /**
  * Manages the isolated Python `.venv`, `mpremote` version checks, MicroPython stub packages,
  * and workspace IntelliSense settings.
  */
 export class EnvController {
+  public static readonly WORKSPACE_MARKER_KEY = "mpyflow.isMicroPythonWorkspace";
   private currentEnv: ManagedEnvironment | undefined;
   private versionPromptOpen = false;
+  private pythonPromptOpen = false;
+  private pythonPromptChecked = false;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -39,9 +45,48 @@ export class EnvController {
     return this.currentEnv;
   }
 
-  public applyIntelliSenseToWorkspaces(env: ManagedEnvironment, notify = false): void {
+  private getTypingsRootDir(): string {
+    return path.join(this.context.globalStorageUri.fsPath, "typings");
+  }
+
+  public hasWorkspaceMarker(): boolean {
+    return (
+      this.context.workspaceState?.get<boolean>(EnvController.WORKSPACE_MARKER_KEY, false) === true
+    );
+  }
+
+  public async markMicroPythonWorkspace(): Promise<void> {
+    if (this.context.workspaceState?.update) {
+      await this.context.workspaceState.update(EnvController.WORKSPACE_MARKER_KEY, true);
+    }
+  }
+
+  public getRecognizedWorkspaceFolders(typingsRootDir?: string): vscode.WorkspaceFolder[] {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    if (folders.length === 0) {
+      return [];
+    }
+    if (this.hasWorkspaceMarker()) {
+      return [...folders];
+    }
+    const rootDir = typingsRootDir ?? this.getTypingsRootDir();
+    return folders.filter((folder) => isMicroPythonWorkspaceFolder(folder.uri.fsPath, rootDir));
+  }
+
+  public isMicroPythonWorkspace(typingsRootDir?: string): boolean {
+    if (this.hasWorkspaceMarker()) {
+      return true;
+    }
+    return this.getRecognizedWorkspaceFolders(typingsRootDir).length > 0;
+  }
+
+  public applyIntelliSenseToWorkspaces(
+    env: ManagedEnvironment,
+    notify = false,
+    targetFolders?: readonly vscode.WorkspaceFolder[]
+  ): void {
     this.boardCache.writePyrightConfig(env);
-    const folders = vscode.workspace.workspaceFolders;
+    const folders = targetFolders ?? vscode.workspace.workspaceFolders;
     if (!folders || folders.length === 0) {
       if (notify) {
         vscode.window.showWarningMessage(
@@ -80,7 +125,13 @@ export class EnvController {
     }
   }
 
-  public async checkPythonExtension(): Promise<void> {
+  public async checkPythonExtension(force = false): Promise<void> {
+    if (this.pythonPromptChecked) {
+      return;
+    }
+    if (!force && !this.isMicroPythonWorkspace()) {
+      return;
+    }
     const cfg = vscode.workspace.getConfiguration("espMpremote");
     if (!cfg.get<boolean>("autoConfigureIntelliSense", true)) {
       return;
@@ -91,18 +142,27 @@ export class EnvController {
     if (this.context.globalState.get<boolean>("dismissedPythonExtPrompt", false)) {
       return;
     }
-    const choice = await vscode.window.showInformationMessage(
-      "Install the Python extension (Pylance) to enable MicroPython autocomplete and type hints.",
-      "Install Python Extension",
-      "Don't Show Again"
-    );
-    if (choice === "Install Python Extension") {
-      await vscode.commands.executeCommand(
-        "workbench.extensions.installExtension",
-        "ms-python.python"
+    if (this.pythonPromptOpen) {
+      return;
+    }
+    this.pythonPromptOpen = true;
+    this.pythonPromptChecked = true;
+    try {
+      const choice = await vscode.window.showInformationMessage(
+        "Install the Python extension (Pylance) to enable MicroPython autocomplete and type hints.",
+        "Install Python Extension",
+        "Don't Show Again"
       );
-    } else if (choice === "Don't Show Again") {
-      await this.context.globalState.update("dismissedPythonExtPrompt", true);
+      if (choice === "Install Python Extension") {
+        await vscode.commands.executeCommand(
+          "workbench.extensions.installExtension",
+          "ms-python.python"
+        );
+      } else if (choice === "Don't Show Again") {
+        await this.context.globalState.update("dismissedPythonExtPrompt", true);
+      }
+    } finally {
+      this.pythonPromptOpen = false;
     }
   }
 
@@ -158,7 +218,7 @@ export class EnvController {
     const typingsRootDir = path.join(storageRoot, "typings");
 
     this.explorerProvider.setInitializing(true, "Checking connected devices...");
-    this.updateStatusBar("$(sync~spin) ESP: Checking devices...");
+    this.updateStatusBar("$(sync~spin) MPyFlow: Checking devices...");
     try {
       let startupStubsPkg = stubsPackage;
       if (stubsPackage === "auto") {
@@ -175,8 +235,12 @@ export class EnvController {
       if (existingEnv) {
         this.currentEnv = existingEnv;
         this.bridge.restart(existingEnv.pythonPath);
+        this.boardCache.writePyrightConfig(existingEnv);
         if (autoIntelliSense && fs.existsSync(existingEnv.stubsDir)) {
-          this.applyIntelliSenseToWorkspaces(existingEnv, false);
+          const recognizedFolders = this.getRecognizedWorkspaceFolders(existingEnv.typingsRootDir);
+          if (recognizedFolders.length > 0) {
+            this.applyIntelliSenseToWorkspaces(existingEnv, false, recognizedFolders);
+          }
         }
       } else {
         this.bridge.restart(preferredPython);
@@ -253,12 +317,17 @@ export class EnvController {
       void this.checkMpremoteVersion(env.pythonPath);
 
       if (autoIntelliSense || force) {
-        this.applyIntelliSenseToWorkspaces(env, false);
+        const targetFolders = force
+          ? undefined
+          : this.getRecognizedWorkspaceFolders(env.typingsRootDir);
+        if (force || (targetFolders && targetFolders.length > 0)) {
+          this.applyIntelliSenseToWorkspaces(env, false, targetFolders);
+        }
       }
 
       if (env.createdNow) {
         vscode.window.showInformationMessage(
-          `ESP MicroPython ready: local Python venv, mpremote & ${env.stubsPackage} installed.`
+          `MPyFlow ready: local Python venv, mpremote & ${env.stubsPackage} installed.`
         );
       }
     } catch (err) {
@@ -277,35 +346,39 @@ export class EnvController {
   }
 
   public async syncStubsForConnectedPlatform(platform: string): Promise<void> {
+    await this.markMicroPythonWorkspace();
     const cfg = vscode.workspace.getConfiguration("espMpremote");
     const configuredStubs = cfg.get<string>("stubsPackage", "auto");
     const autoIntelliSense = cfg.get<boolean>("autoConfigureIntelliSense", true);
-    if (configuredStubs !== "auto" || !this.currentEnv) {
+    if (!this.currentEnv) {
+      void this.checkPythonExtension(true);
       return;
     }
-    const detectedPkg = resolveStubsPackageForPlatform(platform);
-    if (detectedPkg === this.currentEnv.stubsPackage) {
-      return;
+    if (configuredStubs === "auto") {
+      const detectedPkg = resolveStubsPackageForPlatform(platform);
+      if (detectedPkg !== this.currentEnv.stubsPackage) {
+        this.logger.log(
+          `[env] Auto-detected platform '${platform}' -> switching stubs to '${detectedPkg}'`
+        );
+        const stubs = await ensureStubsPackage(
+          this.currentEnv.pythonPath,
+          this.currentEnv.typingsRootDir,
+          detectedPkg,
+          false,
+          (line) => this.logger.log(line)
+        );
+        this.currentEnv = {
+          ...this.currentEnv,
+          stubsDir: stubs.stubsDir,
+          stubsPackage: stubs.stubsPackage,
+        };
+        await this.context.globalState.update("lastAutoStubsPackage", stubs.stubsPackage);
+      }
     }
-    this.logger.log(
-      `[env] Auto-detected platform '${platform}' -> switching stubs to '${detectedPkg}'`
-    );
-    const stubs = await ensureStubsPackage(
-      this.currentEnv.pythonPath,
-      this.currentEnv.typingsRootDir,
-      detectedPkg,
-      false,
-      (line) => this.logger.log(line)
-    );
-    this.currentEnv = {
-      ...this.currentEnv,
-      stubsDir: stubs.stubsDir,
-      stubsPackage: stubs.stubsPackage,
-    };
-    await this.context.globalState.update("lastAutoStubsPackage", stubs.stubsPackage);
     if (autoIntelliSense) {
       this.applyIntelliSenseToWorkspaces(this.currentEnv, false);
     }
+    void this.checkPythonExtension(true);
   }
 
   public async selectBoardStubs(): Promise<void> {
@@ -328,9 +401,11 @@ export class EnvController {
     await vscode.workspace
       .getConfiguration("espMpremote")
       .update("stubsPackage", picked.label, vscode.ConfigurationTarget.Global);
+    await this.markMicroPythonWorkspace();
 
     if (!this.currentEnv) {
       await this.setupLocalEnvAndStartBridge(false);
+      void this.checkPythonExtension(true);
       return;
     }
 
@@ -369,5 +444,6 @@ export class EnvController {
       stubsPackage: stubs.stubsPackage,
     };
     this.applyIntelliSenseToWorkspaces(this.currentEnv, true);
+    void this.checkPythonExtension(true);
   }
 }

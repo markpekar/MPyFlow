@@ -98,6 +98,77 @@ function normalizePosix(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "");
 }
 
+function normalizeCompare(p: string): string {
+  const norm = normalizePosix(p);
+  return process.platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+function isUnderRoot(entry: unknown, typingsRootNorm: string): boolean {
+  if (typeof entry !== "string" || !typingsRootNorm) {
+    return false;
+  }
+  const norm = normalizeCompare(entry);
+  return norm === typingsRootNorm || norm.startsWith(typingsRootNorm + "/");
+}
+
+/**
+ * Returns true if the workspace folder appears to be a MicroPython project:
+ * contains `.mpyignore` or `boot.py`, or already references MPyFlow's managed
+ * typings directory in `.vscode/settings.json`.
+ */
+export function isMicroPythonWorkspaceFolder(
+  workspaceDir: string,
+  typingsRootDir?: string
+): boolean {
+  if (
+    fs.existsSync(path.join(workspaceDir, ".mpyignore")) ||
+    fs.existsSync(path.join(workspaceDir, "boot.py"))
+  ) {
+    return true;
+  }
+
+  if (!typingsRootDir) {
+    return false;
+  }
+
+  const settingsPath = path.join(workspaceDir, ".vscode", "settings.json");
+  if (!fs.existsSync(settingsPath)) {
+    return false;
+  }
+
+  try {
+    const raw = fs.readFileSync(settingsPath, "utf-8");
+    if (!raw.trim()) {
+      return false;
+    }
+    const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return false;
+    }
+    const settings = parsed as Record<string, unknown>;
+    const normRoot = normalizeCompare(typingsRootDir);
+    if (isUnderRoot(settings["python.analysis.stubPath"], normRoot)) {
+      return true;
+    }
+    if (
+      Array.isArray(settings["python.analysis.typeshedPaths"]) &&
+      settings["python.analysis.typeshedPaths"].some((entry) => isUnderRoot(entry, normRoot))
+    ) {
+      return true;
+    }
+    if (
+      Array.isArray(settings["python.analysis.extraPaths"]) &&
+      settings["python.analysis.extraPaths"].some((entry) => isUnderRoot(entry, normRoot))
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
+
 function replaceManagedPath(existing: string[], typingsRootNorm: string, nextStubsNorm: string): string[] {
   const prefix = typingsRootNorm + "/";
   const filtered = existing.filter((entry) => {

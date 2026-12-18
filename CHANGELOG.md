@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.1
+
+- **Guard `.vscode/settings.json` & Python Extension Prompt in Ordinary Python Repos (`src/env/IntelliSenseConfigurator.ts`, `src/env/EnvController.ts`, `src/extension.ts`, `src/commands/projectCommands.ts`, `src/commands/envCommands.ts`):**
+  - Stopped `startBridgeAndCheckDevices()` from auto-modifying `.vscode/settings.json` on startup for arbitrary Python workspaces. Startup auto-configuration now runs only for recognized MicroPython folders (`.mpyignore`, `boot.py`, managed MPyFlow typings already in `.vscode/settings.json`, or a saved `workspaceState` marker).
+  - Saved the workspace marker (`mpyflow.isMicroPythonWorkspace`) and applied IntelliSense (respecting `espMpremote.autoConfigureIntelliSense`) on explicit board connect (`syncStubsForConnectedPlatform`), `espMpremote.initProject`, `espMpremote.configureIntelliSense`, and `espMpremote.selectBoardStubs`. Multi-root startup only configures recognized MicroPython folders.
+  - Guarded `checkPythonExtension()` so ordinary Python repositories are not prompted to install `ms-python.python` until the workspace is recognized or the user opens the MPyFlow view, connects a board, initializes a project, or invokes IntelliSense setup (prompted at most once per session).
+- **Marketplace Positioning, SEO & README Repackaging (`package.json`, `README.md`):**
+  - Restored the focused `v0.3.0` core-IDE `displayName` (`MPyFlow — MicroPython IDE (ESP32, Pico, STM32)`), rewrote `description` around zero-setup `mpremote`, live `/remote` mount, REPL + Serial Plotter, 1-click flasher, auto Pylance stubs, and built-in local MCP server, and rebalanced `keywords` (30 tags max) to add high-intent MicroPython/hardware terms while keeping core agent tags.
+  - Restored the `v0.3.0` Hero (`media/recording.gif`), `Why MPyFlow?`, and comparison table flow in `README.md`, merged all `v0.4.0` IDE features (`/remote` mount, `Deploy as main.py`, interactive sync preview, inline `Auto-upload on Save` toggle), moved `media/ai-demo.gif` into **Built-in MCP Server (Optional)** with explicit **`100% local (127.0.0.1), zero cloud, zero API keys, optional`** framing, and fixed the Troubleshooting command title (`MPyFlow: USB Drivers & Cable Help`).
+- **View Overflow MCP Actions & Legacy UI Cleanup (`package.json`, `src/env/EnvController.ts`):**
+  - Added `espMpremote.configureMcp` and `espMpremote.showMcpStatus` to the `espMpremote.explorer` `view/title` overflow (`...`) menu without cluttering toolbar navigation icons.
+  - Cleaned legacy `ESP:` / `ESP MicroPython` status/notification strings in `src/env/EnvController.ts` to `MPyFlow:` / `MPyFlow ready:`.
+- **Tests (`scripts/test-env.mjs`, `scripts/test-user-flows.mjs`):**
+  - Added unit tests for `isMicroPythonWorkspaceFolder()` and Flow 18 verifying startup leaves ordinary Python workspaces untouched, recognizes MicroPython folders, saves `workspaceState` markers on connect/init/configure, and guards `checkPythonExtension()`.
+
 ## 0.4.0
 
 - **Live Workspace Mount (`/remote`) & Smart `ImportError`/`ENOENT` Hints (`python/bridge.py`, `src/execution/MountHintHelper.ts`):**
